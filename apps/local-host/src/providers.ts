@@ -55,7 +55,7 @@ export interface HostProviderRegistration {
   definition: ProviderDefinition
   descriptor: Omit<HostProvider, 'connectionIds'>
   connect?(inbox: Inbox, owner: string, credentials: Record<string, string>, origin: string): Promise<ConnectResult>
-  reconnect?(inbox: Inbox, owner: string, connectionId: string, credentials: Record<string, string>): Promise<ConnectResult>
+  reconnect?(inbox: Inbox, owner: string, connectionId: string, credentials: Record<string, string>, origin: string): Promise<ConnectResult>
   mount?(inbox: Inbox, authenticate: InboxApiOptions['authenticate']): HostExtension
 }
 
@@ -180,17 +180,20 @@ export function createRealRegistrations(config: LocalConfig, runtime: ReturnType
       return coordinator ??= options.host(inbox)
     }
     const definition = { ...pinned(base), scopes: options.scopes, refresh: options.refresh }
+    async function authorize(inbox: Inbox, owner: string, origin: string, connectionId?: string): Promise<ConnectResult> {
+      if (origin !== config.web.origin) throw new InboxError('HOST_OAUTH_ORIGIN_REQUIRED', 'Open the configured web.origin before starting OAuth so its session and callback stay on the same origin.', 409)
+      const attempt = await oauth(inbox).start(owner, connectionId === undefined ? undefined : { connectionId })
+      if (!attempt.authorizeUrl) throw new InboxError('HOST_OAUTH_UNAVAILABLE', 'OAuth could not be started.', 503)
+      const url = new URL(attempt.authorizeUrl)
+      if (url.origin !== config.web.origin) throw new InboxError('HOST_OAUTH_UNAVAILABLE', 'OAuth origin does not match the local web origin.', 503)
+      return { authorizeUrl: `${url.pathname}${url.search}` }
+    }
     return {
       definition,
       descriptor: describeProvider(definition, { ready: !!options.oauthConfig, setupMessage: options.setupMessage }),
-      async connect(inbox, owner, _credentials, origin) {
-        if (origin !== config.web.origin) throw new InboxError('HOST_OAUTH_ORIGIN_REQUIRED', 'Open the configured web.origin before starting OAuth so its session and callback stay on the same origin.', 409)
-        const attempt = await oauth(inbox).start(owner)
-        if (!attempt.authorizeUrl) throw new InboxError('HOST_OAUTH_UNAVAILABLE', 'OAuth could not be started.', 503)
-        const url = new URL(attempt.authorizeUrl)
-        if (url.origin !== config.web.origin) throw new InboxError('HOST_OAUTH_UNAVAILABLE', 'OAuth origin does not match the local web origin.', 503)
-        return { authorizeUrl: `${url.pathname}${url.search}` }
-      },
+      connect: (inbox, owner, _credentials, origin) => authorize(inbox, owner, origin),
+      // An untargeted attempt only refreshes a connected grant; a grant needing sign-in must name its connection.
+      reconnect: (inbox, owner, connectionId, _credentials, origin) => authorize(inbox, owner, origin, connectionId),
       mount(inbox, authenticate) {
         const api = options.api({ oauth: () => oauth(inbox), authenticate, allowedOrigins: config.web.allowedOrigins })
         const authorizePath = new RegExp(`^/v1/oauth/${options.slug}/authorize/([^/%]+)$`)

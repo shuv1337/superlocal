@@ -273,7 +273,7 @@ export default function ProviderConnections({ host, store, resume, onStepChange,
                   setPreset(defaultOption(owner));
                   setStep({ kind: "connect", providerId: owner.id, reconnectId: connectionId });
                 }}>Reconnect</button>}
-                {writable && owner.connection === "oauth" && attention && <button type="button" className="settings-text-button" onClick={() => setStep({ kind: "connect", providerId: owner.id, reconnectId: null })}>Sign in again</button>}
+                {writable && owner.connection === "oauth" && attention && <button type="button" className="settings-text-button" onClick={() => setStep({ kind: "connect", providerId: owner.id, reconnectId: connectionId })}>Sign in again</button>}
               </li>;
             })}
           </ul>
