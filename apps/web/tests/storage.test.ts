@@ -24,6 +24,8 @@ test("application access fails closed and never infers a local session from inva
   }) as typeof fetch;
   try {
     assert.deepEqual(await readApplicationAccess(), { method: "loopback" });
+    payload = { method: "tailscale" };
+    assert.deepEqual(await readApplicationAccess(), { method: "tailscale" });
     payload = { method: "google", authenticated: false, user: { email: "hidden@example.test" } };
     assert.deepEqual(await readApplicationAccess(), { method: "google", authenticated: false, user: null, scope: null });
     payload = { method: "google", authenticated: true, user: { name: "Approved", email: "approved@example.test" }, scope: scopeA };
@@ -33,7 +35,7 @@ test("application access fails closed and never infers a local session from inva
       payload = { ...identity as object, scope };
       await assert.rejects(readApplicationAccess(), error => error instanceof Error && !(error instanceof ApplicationAccessUnavailable));
     }
-    for (const invalid of [{}, null, { method: "google", authenticated: "true" }, { method: "google", authenticated: true }, { method: "google", authenticated: true, user: { email: "approved@example.test" } }]) {
+    for (const invalid of [{}, null, { method: "unknown" }, { method: "google", authenticated: "true" }, { method: "google", authenticated: true }, { method: "google", authenticated: true, user: { email: "approved@example.test" } }]) {
       payload = invalid;
       await assert.rejects(readApplicationAccess(), error => error instanceof Error && !(error instanceof ApplicationAccessUnavailable));
     }
