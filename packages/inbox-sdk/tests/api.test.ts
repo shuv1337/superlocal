@@ -8638,7 +8638,7 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
   })
 
   test('built-in Outlook resolves opaque Graph parent and confirmed state by delta ID after restart', async () => {
-    let stage: 'seed' | 'flags' | 'sparse' | 'edit' = 'seed', details = 0
+    let stage: 'seed' | 'flags' | 'sparse' | 'edit' | 'reply-to' = 'seed', details = 0
     const parentFolderId = 'opaque-folder-graph-id'
     const outlook = builtInProviders.find(provider => provider.id === 'outlook')!
     const date = new Date(EPOCH).toISOString()
@@ -8650,6 +8650,7 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
       if (url.pathname.endsWith('/mailFolders/inbox')) return Response.json({ id: parentFolderId, displayName: 'Inbox' })
       if (url.pathname.endsWith('/messages/delta')) return Response.json({
         value: [stage === 'seed' ? full() : stage === 'edit' ? full('Edited Graph text')
+          : stage === 'reply-to' ? { ...full('Edited Graph text'), replyTo: [{ emailAddress: { address: 'reply@example.test' } }] }
           : stage === 'sparse' ? { id: 'graph-message', receivedDateTime: date, subject: full().subject }
             : { id: 'graph-message', parentFolderId, flag: { flagStatus: 'flagged' } }],
         '@odata.deltaLink': `${url.origin}${url.pathname}?token=${stage}`,
@@ -8679,16 +8680,21 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
     expect(edited.bodyHtml).toContain('Edited Graph text')
     expect(edited.bodyRevision).not.toBe(message.bodyRevision)
     expect(edited.isStarred).toBe(true)
+    stage = 'reply-to'
+    expect(await h.inbox.sync('alice', account.id)).toMatchObject({ synchronized: 1 })
+    expect((await h.inbox.message('alice', message.id)).replyTo?.[0]?.email).toBe('reply@example.test')
+    expect(details).toBe(1)
   })
 
-  test('Outlook replays the same six-message delta and reaches its terminal checkpoint with three attachment reads per window', async () => {
+  test.each([false, true])('Outlook six-message replay reaches its terminal checkpoint with three attachment reads per window; dangling CID = %s', async dangling => {
     const outlook = builtInProviders.find(provider => provider.id === 'outlook')!
     const parentFolderId = 'opaque-folder-graph-id'
     const tokenInputs: Array<string | null> = [], attachments: string[] = []
     let successfulInWindow = 0, details = 0
     const page = Array.from({ length: 6 }, (_, index) => ({ id: `mail-${index + 1}`, subject: `Fictional ${index + 1}`, parentFolderId,
       from: { emailAddress: { address: 'sender@example.test' } }, receivedDateTime: new Date(EPOCH).toISOString(),
-      body: { contentType: 'text', content: 'Fictional body' }, isRead: true, hasAttachments: true }))
+      body: dangling ? { contentType: 'html', content: '<img src="cid:missing">' } : { contentType: 'text', content: 'Fictional body' },
+      isRead: true, hasAttachments: !dangling }))
     const h = await fixture({ providers: [outlook], fetch: (async request => {
       const url = new URL(String(request))
       if (url.pathname.endsWith('/me')) return Response.json({ mail: 'outlook@example.test' })
@@ -8703,7 +8709,7 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
         attachments.push(id)
         if (successfulInWindow >= 3) return new Response(null, { status: 504, headers: { 'Retry-After': '0' } })
         successfulInWindow++
-        return Response.json({ value: [{ id: `attachment-${id}`, name: 'fixture.txt', contentType: 'text/plain', size: 1 }] })
+        return Response.json({ value: dangling ? [] : [{ id: `attachment-${id}`, name: 'fixture.txt', contentType: 'text/plain', size: 1 }] })
       }
       details++
       return Response.json(page.find(message => url.pathname.endsWith(`/${message.id}`)))
@@ -8725,7 +8731,7 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
     expect(details).toBe(0)
   })
 
-  test.each(['attachment', 'gate', 'send'] as const)('Outlook settles the durable draft according to dispatch stage: %s', async stage => {
+  test.each(['attachment', 'gate', 'send', 'create-timeout', 'send-timeout'] as const)('Outlook settles the durable draft according to dispatch stage: %s', async stage => {
     const outlook = builtInProviders.find(provider => provider.id === 'outlook')!
     const source = { id: 'original', parentFolderId: 'inbox', subject: 'Fictional thread',
       from: { emailAddress: { address: 'sender@example.test' } }, receivedDateTime: new Date(EPOCH).toISOString(),
@@ -8741,8 +8747,9 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
       if (path.endsWith('/mailFolders')) return new Response(null, { status: 429, headers: { 'Retry-After': '15' } })
       if (path.endsWith('/messages/delta')) return Response.json({ value: [source] })
       if (path.endsWith('/messages/original')) return Response.json(source)
-      if (path.endsWith('/createReply')) return patched()
+      if (path.endsWith('/createReply')) { if (stage === 'create-timeout') await patchGate.wait(); return patched() }
       if (path.endsWith('/remote-draft')) { if (stage === 'gate') await patchGate.wait(); return patched() }
+      if (path.endsWith('/send') && stage === 'send-timeout') await patchGate.wait()
       if (path.endsWith('/attachments') || path.endsWith('/send')) return new Response(null, { status: 504 })
       throw new Error('Unexpected fictional Graph request')
     }) as typeof fetch })
@@ -8755,22 +8762,37 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
     }) : null
     const draft = await h.draft('alice', account.id, { mode: 'reply', sourceMessageId: original.id, bodyText: 'Fictional reply', attachmentIds: attachment ? [attachment.id] : [] })
     const operation = await h.submit('alice', draft, `outlook-no-replay-${stage}`)
+    const deadline = new AbortController()
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    const timers = stage.endsWith('-timeout') ? spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      if (ms !== 30_000) return timeout(ms)
+      timers!.mockRestore()
+      return deadline.signal
+    }) : undefined
     const work = h.pending(h.inbox.runDue())
     if (stage === 'gate') {
       await bounded(patchGate.entered, 'Graph draft patch before send')
       await expect(h.inbox.folders('alice', account.id)).rejects.toMatchObject({ code: 'RATE_LIMITED' })
       patchGate.release()
     }
-    await work
-    const expected = stage === 'send' ? { status: 'uncertain', problem: { code: 'SEND_UNCERTAIN', retryable: false } }
+    try {
+      if (timers) {
+        await bounded(patchGate.entered, 'Graph request held across SDK deadline')
+        deadline.abort()
+      }
+      await work
+    } finally { timers?.mockRestore(); patchGate.release() }
+    const uncertain = stage === 'send' || stage === 'send-timeout'
+    const expected = uncertain ? { status: 'uncertain', problem: { code: 'SEND_UNCERTAIN', retryable: false } }
       : { status: 'failed', problem: { code: 'SEND_NOT_DISPATCHED', retryable: false } }
     expect(await h.inbox.operation('alice', operation.id)).toMatchObject({ ...expected, attempts: 1 })
     await h.restart()
     h.clock.value += 60_000
     await h.inbox.runDue()
     expect(await h.inbox.operation('alice', operation.id)).toMatchObject({ ...expected, attempts: 1 })
-    expect(await h.inbox.draft('alice', draft.id)).toMatchObject({ status: stage === 'send' ? 'submitted' : 'active', bodyText: 'Fictional reply' })
-    expect(writes).toEqual(['createReply', 'remote-draft', ...(stage === 'gate' ? [] : [stage === 'attachment' ? 'attachments' : 'send'])])
+    expect(await h.inbox.draft('alice', draft.id)).toMatchObject({ status: uncertain ? 'submitted' : 'active', bodyText: 'Fictional reply' })
+    expect(writes).toEqual(['createReply', ...(stage === 'create-timeout' ? [] : ['remote-draft']),
+      ...(uncertain ? ['send'] : stage === 'attachment' ? ['attachments'] : [])])
   })
 
   test('an expired hard Graph cooldown becomes a soft backoff after a network failure', async () => {

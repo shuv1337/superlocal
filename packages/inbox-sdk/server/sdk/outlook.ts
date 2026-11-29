@@ -41,6 +41,7 @@ import {
   type ProviderCredentials,
   type ProviderFolder,
   type ProviderListResult,
+  type SendContext,
   type SendInput,
   type SendResult,
   type SyncCursor,
@@ -178,11 +179,15 @@ function hasInlineAttachments(message: GraphMessage): boolean {
 function matchesKnownContent(message: GraphMessage, known: KnownMessageState): boolean {
   if (message.subject !== known.subject || normalizeDate(message.receivedDateTime) !== known.receivedAt) return false
   if (Array.isArray(message.attachments)) return false
-  if (known.hasAttachments !== undefined && known.hasAttachments !== Boolean(message.hasAttachments || hasInlineAttachments(message))) return false
-  if (!known.body) return true
+  // A CID reference can resolve to no attachments even after a successful lookup.
+  if (known.hasAttachments !== undefined && known.hasAttachments !== Boolean(message.hasAttachments)
+    && !(known.hasAttachments && hasInlineAttachments(message))) return false
+  if (!known.body) return false
+  if (message.replyTo !== undefined
+    && JSON.stringify(graphRecipients(message.replyTo)) !== JSON.stringify(known.body.replyTo ?? [])) return false
   const html = typeof message.body?.contentType === 'string' && message.body.contentType.toLowerCase() === 'html'
-  return message.body?.content === (html ? known.body.bodyHtml : known.body.bodyText)
-    && (html || !known.body.bodyHtml)
+  const cached = html ? known.body.bodyHtml : known.body.bodyText
+  return typeof cached === 'string' && message.body?.content === cached && (html || known.body.bodyHtml === '')
 }
 
 const GRAPH_FOLDERS: Partial<Record<MailFolder, string>> = {
@@ -244,6 +249,7 @@ function classifyFolder(name: string): MailFolder | null {
 export class OutlookProvider implements InboxProvider {
   readonly type = 'outlook' as const
   readonly capabilities = OUTLOOK_CAPABILITIES
+  readonly reportsSendDispatch = true
   readonly accountId: string
   private readonly credentials: OutlookCredentials
   private readonly baseUrl: string
@@ -421,6 +427,7 @@ export class OutlookProvider implements InboxProvider {
     if (!message || typeof message.id !== 'string' || !message.id) {
       throw new ProviderError('outlook', 'UPSTREAM', 'Graph returned a message without a valid identifier')
     }
+    validateGraphFlags(message)
     const body = typeof message.body?.content === 'string' ? message.body.content : ''
     const isHtml = typeof message.body?.contentType === 'string' && message.body.contentType.toLowerCase() === 'html'
     const folder = message.isDraft
@@ -831,7 +838,7 @@ export class OutlookProvider implements InboxProvider {
     }
   }
 
-  async send(input: SendInput): Promise<SendResult> {
+  async send(input: SendInput, context?: SendContext): Promise<SendResult> {
     if (input.accountId !== undefined && input.accountId !== this.accountId) {
       throw new ProviderAuthorizationError('outlook', 'The message belongs to a different account')
     }
@@ -859,6 +866,7 @@ export class OutlookProvider implements InboxProvider {
 
     let draft: GraphMessage | undefined
     let sendDispatched = false
+    const signal = context?.signal
     const continuation = { mode: 'continuation' } as const
     const reply = input.sourceMessageId || input.threadId
     try {
@@ -866,27 +874,28 @@ export class OutlookProvider implements InboxProvider {
         const original = input.sourceMessageId ? await this.getMessage(input.sourceMessageId)
           : (await this.getThread(input.threadId!)).messages.at(-1)!
         const action = input.replyAll ? 'createReplyAll' : 'createReply'
-        draft = await this.request<GraphMessage>(`/me/messages/${encodeURIComponent(original.id)}/${action}`, { method: 'POST' })
+        draft = await this.request<GraphMessage>(`/me/messages/${encodeURIComponent(original.id)}/${action}`, { method: 'POST', signal })
         const patched = await this.request<GraphMessage>(`/me/messages/${encodeURIComponent(draft.id)}`, {
           method: 'PATCH',
-          body: JSON.stringify(payload),
+          body: JSON.stringify(payload), signal,
         }, undefined, continuation)
         if (patched?.id) draft = patched
         for (const attachment of attachments) {
           await this.request<GraphAttachment>(`/me/messages/${encodeURIComponent(draft.id)}/attachments`, {
             method: 'POST',
-            body: JSON.stringify(attachment),
+            body: JSON.stringify(attachment), signal,
           }, undefined, continuation)
         }
       } else {
         if (attachments.length) payload.attachments = attachments
-        draft = await this.request<GraphMessage>('/me/messages', { method: 'POST', body: JSON.stringify(payload) })
+        draft = await this.request<GraphMessage>('/me/messages', { method: 'POST', body: JSON.stringify(payload), signal })
       }
-      await this.request<void>(`/me/messages/${encodeURIComponent(draft.id)}/send`, { method: 'POST' }, undefined, {
-        mode: 'continuation', onDispatch: () => { sendDispatched = true },
+      await this.request<void>(`/me/messages/${encodeURIComponent(draft.id)}/send`, { method: 'POST', signal }, undefined, {
+        mode: 'continuation', onDispatch: () => { sendDispatched = true; context?.onDispatch() },
       })
     } catch (cause) {
-      if (!draft && cause instanceof ProviderError && (cause.code === 'AUTHENTICATION' || cause.code === 'RATE_LIMITED' && cause.status === 429)) throw cause
+      if (!draft && (cause instanceof ProviderError && cause.code === 'AUTHENTICATION'
+        || cause instanceof ProviderRateLimitError && (cause.status === undefined || cause.status === 429))) throw cause
       // Rejection before sending, or an explicit Graph refusal to send, can
       // restore the local draft. Neither path can replay draft creation.
       if (!sendDispatched || cause instanceof ProviderError && [400, 401, 403, 404, 422, 429].includes(cause.status ?? 0)) {

@@ -2380,14 +2380,20 @@ describe('provider-specific native failures and effective grants', () => {
       expect(result.messages.find(message => message.id === 'draft')).toMatchObject({ folder: 'drafts', bodyText: body.content })
       expect(result.messages.find(message => message.id === 'moved')).toMatchObject({ folder: 'archive', bodyText: body.content })
       expect(result.messageStates).toBeUndefined()
+      const noBodyHint = await provider.sync(null, { knownMessageStates: [{
+        id: 'new-0', subject: 'new-0', receivedAt: date, folder: 'inbox', isRead: true, isStarred: false,
+      }] })
+      expect(noBodyHint.messages.find(message => message.id === 'new-0')?.bodyText).toBe(body.content)
     } finally { await provider.disconnect() }
   })
 
-  test.each([{ isRead: 'true' }, { flag: { flagStatus: 'unknown' } }, { flag: null }])('Outlook rejects malformed delta flags: %j', async fields => {
+  test.each([{ isRead: 'false' }, { flag: { flagStatus: 'unknown' } }, { flag: null }])('Outlook rejects malformed delta and detail flags: %j', async fields => {
+    const message = { id: 'known', ...fields }
     const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token',
-      fetch: (async (_input: RequestInfo | URL) => Response.json({ value: [{ id: 'known', ...fields }] })) as typeof fetch })
+      fetch: (async (input: RequestInfo | URL) => Response.json(new URL(String(input)).pathname.endsWith('/delta') ? { value: [message] } : message)) as typeof fetch })
     try {
       await failure(() => provider.sync(null, { knownMessageStates: [{ id: 'known', isRead: false, isStarred: true }] }), 'UPSTREAM', false)
+      await failure(() => provider.getMessage(message.id), 'UPSTREAM', false)
     } finally { await provider.disconnect() }
   })
 
@@ -2425,7 +2431,7 @@ describe('provider-specific native failures and effective grants', () => {
     const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token',
       fetch: (async (input, init) => {
         const id = new URL(String(input)).pathname.split('/').at(-1)!
-        if (id === 'mailFolders') return new Response(null, { status: 429, headers: { 'Retry-After': '0.05' } })
+      if (id === 'mailFolders') return new Response(null, { status: 429, headers: { 'Retry-After': '0.15' } })
         writes.push(`${init?.method} ${id}`)
         if (id === 'messages') { draftEntered(); return draft }
         return new Response(null, { status: 429, headers: { 'Retry-After': '0' } })
@@ -2434,6 +2440,7 @@ describe('provider-specific native failures and effective grants', () => {
     try {
       await entered
       await failure(() => provider.listFolders(), 'RATE_LIMITED', true)
+      await expect(provider.send({ to: 'recipient@example.test', subject: 'Blocked draft' })).rejects.toMatchObject({ code: 'RATE_LIMITED', retryable: true, status: undefined })
       finishDraft(Response.json({ id: 'draft' }))
       await Bun.sleep(10)
       expect(writes).toEqual(['POST messages'])

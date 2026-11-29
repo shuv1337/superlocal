@@ -9,7 +9,7 @@ import { createMediaStore } from './media'
 import { mailFacts } from './mail-facts'
 import { mailPreview } from './mail-preview'
 import { FORWARDING_BODY_BYTES, FORWARDING_DEPTH, forwardingRfcId, isForwardedCopy, type ForwardingBody, type ForwardingMessage } from './forwarding'
-import { ProviderError, ProviderMutationError, type InboxProvider, type MailAccount, type MailMessage, type SyncResult, type SendInput } from '../server/sdk/types'
+import { ProviderError, ProviderMutationError, ProviderSendNotDispatchedError, type InboxProvider, type MailAccount, type MailMessage, type SyncResult, type SendInput } from '../server/sdk/types'
 import { CredentialError, InboxError, MAILBOX_SYNC_PROBLEM_CODES, type MailboxSyncStatus, type MailboxSyncProblemCode, type Account, type BlobInfo, type ChangeEvent, type Changes, type CredentialContext, type CredentialState, type Draft,
   type DraftInput, type Folder, type Inbox, type InboxOptions, type Label, type Message,
   type MessageSummary, type MutationInput, type Operation, type Participant, type Policy,
@@ -1240,7 +1240,7 @@ export function createInbox(options: InboxOptions): Inbox {
     }
   }
 
-  async function io<T>(row: AccountRow, action: (provider: InboxProvider) => Promise<T>): Promise<T> {
+  async function io<T>(row: AccountRow, action: (provider: InboxProvider, signal: AbortSignal) => Promise<T>): Promise<T> {
     for (let attempt = 0; ; attempt++) {
       const provider = await providerFor(row, attempt ? 'rejected' : 'operation')
       const key = generationKey(row)
@@ -1253,7 +1253,7 @@ export function createInbox(options: InboxOptions): Inbox {
           const abort = () => { retireInstance(key, true); reject(new InboxError('NETWORK', 'Mailbox request interrupted.', 502, true)) }
           if (signal.aborted) { abort(); return }
           signal.addEventListener('abort', abort, { once: true })
-          Promise.resolve().then(() => action(provider)).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+          Promise.resolve().then(() => action(provider, signal)).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
         })
         refreshCapabilities(row, provider)
         return result
@@ -1765,6 +1765,7 @@ export function createInbox(options: InboxOptions): Inbox {
     }, Math.max(25, Math.floor(leaseMs / 3)))
     heartbeat.unref?.()
     let dispatched = false
+    let trackedSend: { provider: InboxProvider['type']; signal: AbortSignal } | undefined
     let returnedMutation: { messageId: string; result: MailMessage | null | undefined; deleted: boolean } | undefined
     const persistenceProblem: Problem = { code: 'PARTIAL_MUTATION', message: 'The provider confirmed the change, but its local receipt could not be fully saved. Refresh and reconcile before trying again; automatic retry and undo are unavailable.', retryable: false }
     try {
@@ -1782,15 +1783,17 @@ export function createInbox(options: InboxOptions): Inbox {
           subject: draft.subject, text: draft.bodyText, html: draft.bodyHtml, attachments,
           ...(['reply', 'replyAll'].includes(draft.mode) ? { threadId: payload.nativeThread, sourceMessageId: payload.nativeSource, inReplyTo: payload.inReplyTo,
             references: payload.references, replyAll: false } : {}), headers: { 'X-Inbox-Submission-ID': op.id } }
-        const receipt = await io(account, async provider => {
+        const receipt = await io(account, async (provider, signal) => {
           const key = generationKey(account), controller = controllers.get(key)
           const identities = await providerSendingIdentities(account, provider)
           if (!ownsLease(row)) return null
           assertIdentityBinding(account, key, controller)
           validateDraft(row.owner, draft, true, identities.identities)
           if (!provider.capabilities.send || (['reply', 'replyAll'].includes(draft.mode) && !provider.capabilities.reply)) throw new InboxError('UNSUPPORTED_OPERATION', 'This account cannot send this message.', 409)
-          dispatched = true
-          try { return await provider.send(input) }
+          const tracksDispatch = provider.reportsSendDispatch === true
+          trackedSend = tracksDispatch ? { provider: provider.type, signal } : undefined
+          dispatched = !tracksDispatch
+          try { return await provider.send(input, tracksDispatch ? { signal, onDispatch: () => { dispatched = true } } : undefined) }
           catch (error) {
             // io may retry only a definitely rejected authentication attempt. A later
             // identity/credential failure must not inherit an uncertain-dispatch flag.
@@ -1938,7 +1941,7 @@ export function createInbox(options: InboxOptions): Inbox {
       })
     } catch (error) {
       op = JSON.parse(operationRow(row.owner, row.id).data) as Operation
-      const issue = failure(error)
+      const issue = failure(!dispatched && trackedSend?.signal.aborted ? new ProviderSendNotDispatchedError(trackedSend.provider, error) : error)
       const definitelyRejected = ['AUTHENTICATION','AUTHORIZATION','VALIDATION','NOT_FOUND','UNSUPPORTED_OPERATION','RATE_LIMITED','CREDENTIALS_UNAVAILABLE','CREDENTIALS_REVOKED','SEND_NOT_DISPATCHED'].includes(issue.code)
       transaction(() => {
         if (!ownsLease(row)) return
