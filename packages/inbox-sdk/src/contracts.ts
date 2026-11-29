@@ -71,6 +71,7 @@ export interface MediaOptions {
   /** Explicit pinned transport for hosts with an injected fetch. Otherwise custom fetch makes uncached media fail closed. */
   network?: MediaNetwork
   timeoutMs?: number
+  queueTimeoutMs?: number
   maxBytes?: number
   concurrency?: number
   cacheBytes?: number
@@ -132,8 +133,8 @@ export interface ProviderDefinition {
   name: string
   /** Translate retained native folder roles into upstream category facts, without opening a provider connection. */
   nativeCategoryRoles?: Readonly<Record<string, string>>
-  /** Defaults to true. False omits knownMessageIds/knownMessageStates only; use it only if sync never consumes them. */
-  syncHints?: boolean
+  /** Defaults to eager identity hints. Use false for no hints or 'states-by-id' for bounded lookups. */
+  syncHints?: boolean | 'states-by-id'
   connection?: 'oauth' | 'credentials'
   scopes?: string[]
   /** Runtime cancellation is separate from provider-validated credential fields. */
@@ -154,6 +155,7 @@ export interface InboxOptions {
   fetch?: typeof fetch
   media?: MediaOptions
   syncIntervalMs?: number
+  idleSyncIntervalMs?: number
   eventRetention?: number
   leaseMs?: number
   concurrency?: number
@@ -671,7 +673,7 @@ export interface Inbox {
   policy(owner: string): Promise<Policy>
   setPolicy(owner: string, input: Partial<Policy>): Promise<Policy>
   changes(owner: string, input?: { since?: string; limit?: number }): Promise<ChangePage>
-  subscribe(owner: string, listener: () => void): () => void
+  subscribe(owner: string, listener: () => void, options?: { interactive?: boolean }): () => void
   runDue(): Promise<void>
   poll(): Promise<void>
   start(): void

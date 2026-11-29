@@ -16,6 +16,8 @@ const MAX_REDIRECTS = 3
 const MAX_QUEUED = 64
 const MAX_WAITERS = 128
 const NEGATIVE_TTL = 30_000
+const RETRYABLE_NEGATIVE_TTL = 5_000
+const MAX_ACTIVE_PER_HOST = 3
 const MAX_PIXELS = 32_000_000
 const blocked = new BlockList()
 for (const [address, prefix] of [
@@ -342,8 +344,9 @@ export function createMediaStore(input: {
     return result
   }
   const timeout = setting(options.timeoutMs, 10_000, 30_000)
+  const queueTimeout = setting(options.queueTimeoutMs, 10_000, 30_000)
   const maximum = setting(options.maxBytes, 8 * MiB, 16 * MiB)
-  const concurrency = setting(options.concurrency, 4, 16)
+  const concurrency = setting(options.concurrency, 8, 16)
   const cacheBytes = setting(options.cacheBytes, 64 * MiB, 256 * MiB)
   const cacheEntries = setting(options.cacheEntries, 512, 2048)
   const ttl = setting(options.cacheTtlMs, 24 * 60 * 60_000, 7 * 24 * 60 * 60_000)
@@ -355,7 +358,8 @@ export function createMediaStore(input: {
     expires INTEGER NOT NULL, accessed INTEGER NOT NULL, FOREIGN KEY(message_id) REFERENCES sdk_messages(id) ON DELETE CASCADE
   ); CREATE INDEX IF NOT EXISTS sdk_media_expiry ON sdk_media_cache(expires);`)
   const jobs = new Map<string, Job>()
-  const queue: Array<() => void> = []
+  const queue: Array<{ hostname: string; resume: () => void }> = []
+  const activeByHost = new Map<string, number>()
   let active = 0, waiters = 0, closed = false
 
   function prune() {
@@ -382,21 +386,39 @@ export function createMediaStore(input: {
     }).immediate()
   }
 
-  function releaseSlot() { const next = queue.shift(); if (next) next(); else active-- }
+  function available(hostname: string): boolean {
+    return active < concurrency && (activeByHost.get(hostname) ?? 0) < MAX_ACTIVE_PER_HOST
+  }
 
-  async function slot(signal: AbortSignal): Promise<() => void> {
-    if (active >= concurrency) {
-      let resume!: () => void
-      const pending = new Promise<void>(resolve => { resume = resolve; queue.push(resume) })
-      try { await interruptible(pending, signal) }
-      catch (error) {
-        const index = queue.indexOf(resume)
-        if (index >= 0) queue.splice(index, 1)
-        else releaseSlot() // An abort raced with transfer of the occupied slot.
-        throw error
+  function takeSlot(hostname: string): () => void {
+    active++
+    activeByHost.set(hostname, (activeByHost.get(hostname) ?? 0) + 1)
+    return () => {
+      active--
+      const count = activeByHost.get(hostname)!
+      if (count === 1) activeByHost.delete(hostname)
+      else activeByHost.set(hostname, count - 1)
+      // A saturated hostname must not block the next unrelated host in line.
+      const index = queue.findIndex(entry => available(entry.hostname))
+      if (index >= 0) queue.splice(index, 1)[0]!.resume()
+    }
+  }
+
+  async function slot(hostname: string, signal: AbortSignal): Promise<() => void> {
+    signal.throwIfAborted()
+    if (available(hostname)) return takeSlot(hostname)
+    return new Promise((resolve, reject) => {
+      const entry = { hostname, resume: () => {
+        signal.removeEventListener('abort', cancel)
+        resolve(takeSlot(hostname))
+      } }
+      const cancel = () => {
+        queue.splice(queue.indexOf(entry), 1)
+        reject(aborted(signal))
       }
-    } else active++
-    return releaseSlot
+      queue.push(entry)
+      signal.addEventListener('abort', cancel, { once: true })
+    })
   }
 
   return {
@@ -428,11 +450,15 @@ export function createMediaStore(input: {
       if (!job) {
         if (jobs.size >= concurrency + MAX_QUEUED) throw issue('MEDIA_BUSY', 429, true)
         const controller = new AbortController()
-        const timer = setTimeout(() => controller.abort(issue('MEDIA_TIMEOUT', 504, true)), timeout)
-        const promise = (async () => {
+        let timer = setTimeout(() => controller.abort(issue('MEDIA_BUSY', 429, true)), queueTimeout)
+        const promise = Promise.resolve().then(async () => {
           let release: (() => void) | undefined
           try {
-            release = await slot(controller.signal)
+            if (!network) throw issue('MEDIA_NETWORK_DISABLED', 503)
+            const hostname = destination(source).hostname.replace(/\.$/, '')
+            release = await slot(hostname, controller.signal)
+            clearTimeout(timer)
+            timer = setTimeout(() => controller.abort(issue('MEDIA_TIMEOUT', 504, true)), timeout)
             const result = await fetchPublicImage({ source, network, signal: controller.signal, authorize, maxBytes: maximum, cacheTtlMs: ttl })
             authorize(); controller.signal.throwIfAborted()
             save(owner, messageId, resource, result, result.lifetime)
@@ -441,10 +467,12 @@ export function createMediaStore(input: {
             authorize()
             const safe = controller.signal.aborted ? aborted(controller.signal) : error instanceof MediaError ? error : issue('MEDIA_NETWORK', 502, true)
             input.log?.({ code: safe.code, operation: 'media' })
-            if (!['MEDIA_NETWORK_DISABLED', 'MEDIA_CANCELLED', 'MEDIA_IMAGES_DISABLED'].includes(safe.code)) save(owner, messageId, resource, safe, NEGATIVE_TTL)
+            if (!['MEDIA_BUSY', 'MEDIA_NETWORK_DISABLED', 'MEDIA_CANCELLED', 'MEDIA_IMAGES_DISABLED'].includes(safe.code)) {
+              save(owner, messageId, resource, safe, safe.retryable ? RETRYABLE_NEGATIVE_TTL : NEGATIVE_TTL)
+            }
             throw safe
           } finally { clearTimeout(timer); release?.(); jobs.delete(resource) }
-        })()
+        })
         job = { owner, controller, promise }
         jobs.set(resource, job)
       }

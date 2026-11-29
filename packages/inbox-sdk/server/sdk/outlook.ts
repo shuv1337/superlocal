@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { setTimeout as wait } from 'node:timers/promises'
 import {
   attachmentContent,
   attachmentUrl,
@@ -19,7 +20,9 @@ import {
   ProviderAuthorizationError,
   ProviderCursorExpiredError,
   ProviderError,
+  ProviderMutationError,
   ProviderNotFoundError,
+  ProviderRateLimitError,
   requireThread,
   UnsupportedOperationError,
   type Attachment,
@@ -39,6 +42,7 @@ import {
   type SendInput,
   type SendResult,
   type SyncCursor,
+  type SyncContext,
   type SyncOptions,
   type SyncResult,
 } from './types'
@@ -135,6 +139,20 @@ const ATTACHMENT_FIELDS = 'id,name,contentType,size,isInline,microsoft.graph.fil
  * Graph call shares this budget, with one slot of headroom for requests still settling upstream.
  */
 const MAX_CONCURRENT_REQUESTS = 3
+const MAX_ATTEMPTS = 3
+const MAX_INLINE_WAIT_MS = 5_000
+const SYNC_DEADLINE_MS = 20_000
+const STATE_FIELDS = new Set(['id', 'isRead', 'flag', 'categories', 'parentFolderId', 'isDraft'])
+
+type RequestPolicy =
+  | { mode: 'foreground' | 'continuation' }
+  | { mode: 'sync'; deadline: number; signal: AbortSignal }
+
+type DeltaItem = { message: GraphMessage; fetchDetails: boolean }
+
+function stateFieldsOnly(message: GraphMessage): boolean {
+  return Object.keys(message).every(key => STATE_FIELDS.has(key) || key.startsWith('@odata.'))
+}
 
 const GRAPH_FOLDERS: Partial<Record<MailFolder, string>> = {
   inbox: 'inbox',
@@ -202,6 +220,7 @@ export class OutlookProvider implements InboxProvider {
   private readonly folderIds = new Map<string, MailFolder>()
   private readonly requests = new AbortController()
   private activeRequests = 0
+  private blockedUntil = 0
   private readonly queuedRequests: Array<() => void> = []
   // Preview continuations are instance-bound, like Inbound snapshots; durable sync uses its separate cursor.
   private readonly cursorKey = randomBytes(32)
@@ -246,39 +265,90 @@ export class OutlookProvider implements InboxProvider {
     return headers
   }
 
-  /** Runs one Graph call inside the mailbox's concurrency budget; a finished call hands its slot to the oldest waiter. */
-  private async limited<T>(run: () => Promise<T>): Promise<T> {
-    if (this.activeRequests < MAX_CONCURRENT_REQUESTS) this.activeRequests++
-    else await new Promise<void>((resolve) => { this.queuedRequests.push(resolve) })
+  private async slot(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    if (this.activeRequests < MAX_CONCURRENT_REQUESTS) {
+      this.activeRequests++
+      return
+    }
+    await new Promise<void>((resolve, reject) => {
+      const resume = () => { signal.removeEventListener('abort', abort); resolve() }
+      const abort = () => {
+        this.queuedRequests.splice(this.queuedRequests.indexOf(resume), 1)
+        reject(signal.reason)
+      }
+      this.queuedRequests.push(resume)
+      signal.addEventListener('abort', abort, { once: true })
+    })
+  }
+
+  private rateLimit(cause?: ProviderError): ProviderRateLimitError {
+    return new ProviderRateLimitError('outlook', cause?.message, {
+      retryAfter: Math.max(1, Math.ceil((this.blockedUntil - Date.now()) / 1000)),
+      status: cause?.status, kind: cause?.kind, details: cause?.details,
+    })
+  }
+
+  /** Check the cooldown again after acquiring a slot: another request may have just been throttled. */
+  private async limited<T>(run: (signal: AbortSignal) => Promise<T>, policy: RequestPolicy, callSignal?: AbortSignal | null): Promise<T> {
+    const signals = [this.requests.signal]
+    if (callSignal) signals.push(callSignal)
+    if (policy.mode === 'sync') signals.push(policy.signal)
+    const signal = AbortSignal.any(signals)
+    const inlineUntil = Math.min(Date.now() + MAX_INLINE_WAIT_MS, policy.mode === 'sync' ? policy.deadline : Infinity)
+    let attempts = 0
+    let throttle: ProviderRateLimitError | undefined
     try {
-      return await run()
-    } finally {
-      const next = this.queuedRequests.shift()
-      if (next) next()
-      else this.activeRequests--
+      while (true) {
+        signal.throwIfAborted()
+        const delay = this.blockedUntil - Date.now()
+        if (delay > 0) {
+          if (policy.mode === 'foreground' || this.blockedUntil >= inlineUntil) throw throttle ?? this.rateLimit()
+          await wait(delay, undefined, { signal })
+        }
+        await this.slot(signal)
+        try {
+          signal.throwIfAborted()
+          if (Date.now() < this.blockedUntil) continue
+          attempts++
+          const result = await run(signal)
+          signal.throwIfAborted()
+          return result
+        } catch (error) {
+          if (!(error instanceof ProviderError) || !(error.status === 429 || error.status === 503 && error.retryAfter !== undefined)) throw error
+          const delay = error.retryAfter === undefined ? Math.min(5_000, 1000 * 2 ** (attempts - 1)) : error.retryAfter * 1000
+          this.blockedUntil = Math.max(this.blockedUntil, Date.now() + Math.ceil(delay * (1 + Math.random() * 0.2)))
+          throttle = this.rateLimit(error)
+          if (policy.mode !== 'sync' || attempts >= MAX_ATTEMPTS) throw throttle
+        } finally {
+          const next = this.queuedRequests.shift()
+          if (next) next()
+          else this.activeRequests--
+        }
+      }
+    } catch (error) {
+      if (signal.aborted) {
+        if (policy.mode === 'sync' && policy.signal.aborted && !this.requests.signal.aborted) throw this.rateLimit()
+        throw new ProviderError('outlook', 'NETWORK', 'Graph request was interrupted', { retryable: true, cause: error })
+      }
+      throw error
     }
   }
 
-  private request<T>(pathOrUrl: string, init: RequestInit = {}, pageSize?: number): Promise<T> {
+  private request<T>(pathOrUrl: string, init: RequestInit = {}, pageSize?: number, policy: RequestPolicy = { mode: 'foreground' }): Promise<T> {
     const url = this.resolveUrl(pathOrUrl)
-    return this.limited(() => providerJson<T>(
-      'outlook',
-      this.fetcher,
-      url,
-      {
-        ...init, headers: this.headers(init, pageSize),
-        signal: init.signal ? AbortSignal.any([init.signal, this.requests.signal]) : this.requests.signal,
-      },
-      this.credentials.timeoutMs,
-    ))
+    return this.limited(signal => providerJson<T>('outlook', this.fetcher, url, {
+      ...init, headers: this.headers(init, pageSize), signal,
+    }, this.credentials.timeoutMs), policy, init.signal)
   }
 
   private async collection<T extends { id: string }>(
     pathOrUrl: string,
     init: RequestInit = {},
     pageSize?: number,
+    policy?: RequestPolicy,
   ): Promise<GraphCollection<T>> {
-    const result = await this.request<GraphCollection<T>>(pathOrUrl, init, pageSize)
+    const result = await this.request<GraphCollection<T>>(pathOrUrl, init, pageSize, policy)
     if (!result || typeof result !== 'object' || !Array.isArray(result.value)) {
       throw new ProviderError('outlook', 'UPSTREAM', 'Graph returned an invalid collection')
     }
@@ -356,7 +426,7 @@ export class OutlookProvider implements InboxProvider {
     }
   }
 
-  private async hydrate(message: GraphMessage, folderHint?: MailFolder): Promise<MailMessage> {
+  private async hydrate(message: GraphMessage, folderHint?: MailFolder, policy?: RequestPolicy): Promise<MailMessage> {
     const hasInlineAttachments = typeof message.body?.contentType === 'string'
       && message.body.contentType.toLowerCase() === 'html'
       && typeof message.body.content === 'string'
@@ -369,7 +439,7 @@ export class OutlookProvider implements InboxProvider {
         const url = this.resolveUrl(path)
         if (seen.has(url)) throw new ProviderCursorExpiredError('outlook', 'Graph attachment pagination cursor repeated')
         seen.add(url)
-        const page: GraphCollection<GraphAttachment> = await this.collection<GraphAttachment>(path)
+        const page: GraphCollection<GraphAttachment> = await this.collection<GraphAttachment>(path, {}, undefined, policy)
         attachments.push(...page.value)
         path = page['@odata.nextLink']
       }
@@ -389,8 +459,7 @@ export class OutlookProvider implements InboxProvider {
     for (let index = 0; index < unique.length; index += 5) {
       const settled = await Promise.allSettled(
         unique.slice(index, index + 5).map((message) =>
-          // Delta updates may carry only the changed properties; a full record always includes receivedDateTime.
-          search || !('receivedDateTime' in message) ? this.getMessage(message.id) : this.hydrate(message, folderHint),
+           search || !('receivedDateTime' in message) ? this.getMessage(message.id) : this.hydrate(message, folderHint),
         ),
       )
       for (const result of settled) {
@@ -400,6 +469,36 @@ export class OutlookProvider implements InboxProvider {
     }
 
     return hydrated
+  }
+
+  private async hydrateDelta(
+    items: DeltaItem[],
+    folder: MailFolder,
+    policy: Extract<RequestPolicy, { mode: 'sync' }>,
+  ): Promise<{ messages: MailMessage[]; retryAfter: number }> {
+    const hydrated: MailMessage[] = []
+    let next = 0, retryAfter = 0
+    let fatal: { error: unknown } | undefined
+    const worker = async () => {
+      while (!fatal && !retryAfter && next < items.length) {
+        if (policy.signal.aborted) { retryAfter = this.rateLimit().retryAfter!; break }
+        const index = next++
+        const { message, fetchDetails } = items[index]!
+        try {
+          hydrated[index] = fetchDetails ? await this.messageDetails(message.id, folder, policy) : await this.hydrate(message, folder, policy)
+        } catch (error) {
+          if (error instanceof ProviderNotFoundError) continue
+          if (error instanceof ProviderError && error.retryable && !this.requests.signal.aborted) {
+            retryAfter = Math.max(retryAfter, error.retryAfter ?? 1)
+          } else {
+            fatal = { error }
+          }
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_REQUESTS, items.length) }, worker))
+    if (fatal) throw fatal.error
+    return { messages: hydrated.filter(Boolean), retryAfter }
   }
 
   private folderPath(folder: MailFolder | undefined): string {
@@ -560,11 +659,16 @@ export class OutlookProvider implements InboxProvider {
     return { items, nextCursor, hasMore: !!nextCursor }
   }
 
-  async getMessage(messageId: string): Promise<MailMessage> {
+  private async messageDetails(messageId: string, folderHint?: MailFolder, policy?: RequestPolicy): Promise<MailMessage> {
     const message = await this.request<GraphMessage>(
       `/me/messages/${encodeURIComponent(messageId)}?$select=${encodeURIComponent(MESSAGE_FIELDS)}`,
+      {}, undefined, policy,
     )
-    return this.hydrate(message)
+    return this.hydrate(message, folderHint, policy)
+  }
+
+  getMessage(messageId: string): Promise<MailMessage> {
+    return this.messageDetails(messageId)
   }
 
   async getThread(threadId: string): Promise<MailThread> {
@@ -591,7 +695,9 @@ export class OutlookProvider implements InboxProvider {
     return requireThread('outlook', [...new Map(messages.map((message) => [message.id, message])).values()], threadId)
   }
 
-  async sync(cursor?: SyncCursor | string | null, options: SyncOptions = {}): Promise<SyncResult> {
+  async sync(cursor?: SyncCursor | string | null, options: SyncOptions = {}, context?: SyncContext): Promise<SyncResult> {
+    const deadline = Date.now() + SYNC_DEADLINE_MS
+    const signal = AbortSignal.timeout(SYNC_DEADLINE_MS)
     const current = normalizeCursor('outlook', cursor, 'delta')
     if (current && current.kind !== 'delta') {
       throw new ProviderCursorExpiredError('outlook', 'Graph synchronization requires a delta cursor')
@@ -611,22 +717,56 @@ export class OutlookProvider implements InboxProvider {
     let result: GraphCollection<GraphMessage>
     let fullSync = !current || current.metadata?.snapshot === 'true'
     try {
-      result = await this.collection<GraphMessage>(current?.value ?? initialPath, {}, limit)
+      result = await this.collection<GraphMessage>(current?.value ?? initialPath, { signal }, limit)
     } catch (error) {
       const details = error instanceof ProviderError && error.details && typeof error.details === 'object'
         ? error.details as { error?: { code?: string } }
         : undefined
       if (current && error instanceof ProviderError && (error.status === 410 || details?.error?.code === 'syncStateNotFound')) {
-        result = await this.collection<GraphMessage>(initialPath, {}, limit)
+        result = await this.collection<GraphMessage>(initialPath, { signal }, limit)
         fullSync = true
       } else {
         throw error
       }
     }
 
-    const changes = [...new Map(result.value.map((message) => [message.id, message])).values()]
-    const removedMessageIds = changes.filter((message) => message['@removed']).map((message) => message.id)
-    const messages = await this.hydrateMessages(changes.filter((message) => !message['@removed']), folder)
+    const changes = new Map<string, GraphMessage>()
+    for (const message of result.value) {
+      const prior = changes.get(message.id)
+      changes.set(message.id, prior && stateFieldsOnly(message) && !prior['@removed'] ? { ...prior, ...message } : message)
+    }
+    const changedIds = [...changes.values()].filter(message => !message['@removed']).map(message => message.id)
+    const states = changedIds.length ? context?.knownMessageStates ?? context?.lookupMessageStates?.(changedIds) ?? options.knownMessageStates : undefined
+    const known = new Map(states?.map(state => [state.id, state]))
+    const removedMessageIds: string[] = []
+    const messageStates: NonNullable<SyncResult['messageStates']> = []
+    const details: DeltaItem[] = []
+    for (const change of changes.values()) {
+      if (change['@removed']) {
+        removedMessageIds.push(change.id)
+        continue
+      }
+      const prior = known.get(change.id)
+      const parent = change.parentFolderId
+      const mapped = parent && (this.folderIds.get(parent) ?? (parent === folderId ? folder : classifyFolder(parent)))
+      const sameParent = !parent || (prior?.parentFolderId && prior.parentFolderId !== prior.folder
+        ? parent === prior.parentFolderId : mapped === prior?.folder)
+      const needsDetails = !prior || folder === 'drafts' || change.isDraft === true
+        || Boolean(prior.folder && prior.folder !== folder) || !sameParent
+      // Confirmed hints don't include message content. A full delta record may
+      // contain an edit, so use it rather than treating its flags as the only change.
+      if (!prior || needsDetails || !stateFieldsOnly(change)) {
+        details.push({ message: change, fetchDetails: needsDetails || !('receivedDateTime' in change) })
+        continue
+      }
+      const isRead = change.isRead ?? prior.isRead
+      const isStarred = change.flag ? change.flag.flagStatus === 'flagged' : prior.isStarred
+      if (isRead !== prior.isRead || isStarred !== prior.isStarred) messageStates.push({ id: change.id, isRead, isStarred })
+    }
+    const { messages, retryAfter } = await this.hydrateDelta(details, folder, { mode: 'sync', deadline, signal })
+    if (retryAfter && !messages.length && !messageStates.length && !removedMessageIds.length) {
+      throw new ProviderRateLimitError('outlook', undefined, { retryAfter })
+    }
     const nextLink = result['@odata.nextLink']
     const deltaLink = result['@odata.deltaLink']
     const nextCursor = nextLink || deltaLink
@@ -640,6 +780,8 @@ export class OutlookProvider implements InboxProvider {
       : null
     return {
       messages,
+      ...(messageStates.length ? { messageStates } : {}),
+      ...(retryAfter ? { deferred: { retryAfter } } : {}),
       threads: buildThreads(messages),
       deletedMessageIds: [],
       removedMessageIds,
@@ -678,27 +820,37 @@ export class OutlookProvider implements InboxProvider {
     }))
 
     let draft: GraphMessage
-    if (input.sourceMessageId || input.threadId) {
+    const continuation = { mode: 'continuation' } as const
+    const reply = input.sourceMessageId || input.threadId
+    if (reply) {
       const original = input.sourceMessageId ? await this.getMessage(input.sourceMessageId)
         : (await this.getThread(input.threadId!)).messages.at(-1)!
       const action = input.replyAll ? 'createReplyAll' : 'createReply'
       draft = await this.request<GraphMessage>(`/me/messages/${encodeURIComponent(original.id)}/${action}`, { method: 'POST' })
-      draft = await this.request<GraphMessage>(`/me/messages/${encodeURIComponent(draft.id)}`, {
-        method: 'PATCH',
-        body: JSON.stringify(payload),
-      })
-      for (const attachment of attachments) {
-        await this.request<GraphAttachment>(`/me/messages/${encodeURIComponent(draft.id)}/attachments`, {
-          method: 'POST',
-          body: JSON.stringify(attachment),
-        })
-      }
     } else {
       if (attachments.length) payload.attachments = attachments
       draft = await this.request<GraphMessage>('/me/messages', { method: 'POST', body: JSON.stringify(payload) })
     }
 
-    await this.request<void>(`/me/messages/${encodeURIComponent(draft.id)}/send`, { method: 'POST' })
+    try {
+      if (reply) {
+        draft = await this.request<GraphMessage>(`/me/messages/${encodeURIComponent(draft.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        }, undefined, continuation)
+        for (const attachment of attachments) {
+          await this.request<GraphAttachment>(`/me/messages/${encodeURIComponent(draft.id)}/attachments`, {
+            method: 'POST',
+            body: JSON.stringify(attachment),
+          }, undefined, continuation)
+        }
+      }
+      await this.request<void>(`/me/messages/${encodeURIComponent(draft.id)}/send`, { method: 'POST' }, undefined, continuation)
+    } catch (cause) {
+      // A remote draft already exists. Even a definite rejection of a later
+      // step must not make the job replay the whole send and create another draft.
+      throw new ProviderError('outlook', 'UPSTREAM', 'Graph draft exists but sending did not complete', { cause })
+    }
     return {
       id: draft.id,
       ...(draft.conversationId ? { threadId: draft.conversationId } : {}),
@@ -725,27 +877,25 @@ export class OutlookProvider implements InboxProvider {
       for (const label of mutation.removeLabels ?? []) categories.delete(label)
       changes.categories = [...categories]
     }
-    if (Object.keys(changes).length) {
-      await this.request<GraphMessage>(path, { method: 'PATCH', body: JSON.stringify(changes) })
+    let policy: RequestPolicy = { mode: 'foreground' }
+    const write = async (target: string, method: string, body: unknown) => {
+      const result = await this.request<GraphMessage>(target, { method, body: JSON.stringify(body) }, undefined, policy)
+      policy = { mode: 'continuation' }
+      return result
     }
-
-    if (destination) {
-      if (destination === 'starred') {
-        await this.request<GraphMessage>(path, {
-          method: 'PATCH',
-          body: JSON.stringify({ flag: { flagStatus: 'flagged' } }),
-        })
-      } else {
-        const destinationId = GRAPH_FOLDERS[destination] ?? destination
-        const moved = await this.request<GraphMessage>(`${path}/move`, {
-          method: 'POST',
-          body: JSON.stringify({ destinationId }),
-        })
+    try {
+      if (Object.keys(changes).length) await write(path, 'PATCH', changes)
+      if (destination === 'starred') await write(path, 'PATCH', { flag: { flagStatus: 'flagged' } })
+      else if (destination) {
+        const moved = await write(`${path}/move`, 'POST', { destinationId: GRAPH_FOLDERS[destination] ?? destination })
         if (moved.parentFolderId) this.folderIds.set(moved.parentFolderId, destination)
-        return this.hydrate(moved, destination)
+        return await this.hydrate(moved, destination, policy)
       }
+      return await this.messageDetails(messageId, undefined, policy)
+    } catch (error) {
+      if (policy.mode === 'continuation') throw new ProviderMutationError('outlook')
+      throw error
     }
-    return this.getMessage(messageId)
   }
 
   async getAttachment(messageId: string, attachmentId: string): Promise<AttachmentData> {
@@ -753,20 +903,16 @@ export class OutlookProvider implements InboxProvider {
       `/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}?$select=${ATTACHMENT_FIELDS}`,
     )
     const path = `/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}/$value`
-    const response = await this.limited(() => providerRequest(
-      'outlook',
-      this.fetcher,
-      this.resolveUrl(path),
-      { headers: this.headers(), signal: this.requests.signal },
-      this.credentials.timeoutMs,
-    ))
     const normalized = this.normalizeAttachment(attachment, messageId)
-    return {
-      attachment: normalized,
-      content: await providerBytes('outlook', response),
-      filename: normalized.filename,
-      contentType: response.headers.get('content-type') ?? normalized.contentType,
-    }
+    return this.limited(async signal => {
+      const response = await providerRequest('outlook', this.fetcher, this.resolveUrl(path), { headers: this.headers(), signal }, this.credentials.timeoutMs)
+      return {
+        attachment: normalized,
+        content: await providerBytes('outlook', response),
+        filename: normalized.filename,
+        contentType: response.headers.get('content-type') ?? normalized.contentType,
+      }
+    }, { mode: 'foreground' })
   }
 
   async disconnect(): Promise<void> { this.requests.abort() }

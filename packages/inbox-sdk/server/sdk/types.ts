@@ -44,6 +44,14 @@ export interface SyncCursor {
   metadata?: Record<string, string>
 }
 
+export interface KnownMessageState {
+  id: string
+  isRead: boolean
+  isStarred: boolean
+  folder?: MailFolder
+  parentFolderId?: string
+}
+
 /** SDK runtime hints; separate from a provider's validated operation options. */
 export interface SyncContext {
   /** Latest refreshes start at the head; backfill resumes a durable older-page cursor. */
@@ -54,7 +62,9 @@ export interface SyncContext {
    * Providers may intersect this untruncated hint with a bounded page instead of copying it all. */
   knownMessageIds?: string[]
   /** Last confirmed upstream flags/folder, not optimistic state or mailbox-local Done/snooze. */
-  knownMessageStates?: Array<{ id: string; isRead: boolean; isStarred: boolean; folder?: MailFolder }>
+  knownMessageStates?: KnownMessageState[]
+  /** Read confirmed state by bounded delta IDs, including native aliases. */
+  lookupMessageStates?: (ids: readonly string[]) => KnownMessageState[]
 }
 
 export interface SyncOptions extends SyncContext {
@@ -65,6 +75,10 @@ export interface SyncOptions extends SyncContext {
 
 export interface SyncResult {
   messages: MailMessage[]
+  /** Confirmed flag changes for messages whose content did not change. */
+  messageStates?: Array<{ id: string; isRead?: boolean; isStarred?: boolean }>
+  /** Commit available progress, but replay the same input cursor after the delay. */
+  deferred?: { retryAfter?: number }
   threads: MailThread[]
   deletedMessageIds: string[]
   /** Durable continuation for backfill or native incremental history. */

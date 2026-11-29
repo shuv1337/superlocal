@@ -21,7 +21,8 @@ type AccountRow = { id: string; owner: string; generation: number; status: Accou
 type ConnectionRow = { id: string; owner: string; generation: number; status: Connection['status']; credential_version: number; data: string; credentials: string }
 type MailboxRow = { id: string; owner: string; source: string; connection: string; selector: string; data: string }
 type MembershipRow = { owner: string; source: string; mailbox: string; message: string; data: string }
-type MessageRow = { id: string; owner: string; account: string; generation: number; native_id: string; thread_id: string; confirmed: string; visible: string; body: string; local_labels: string; snoozed_until: string | null; revision: number; deleted: number; last_mutation_seq: number }
+type MessageRow = { id: string; owner: string; account: string; generation: number; native_id: string; thread_id: string; confirmed: string; visible: string; body: string; local_labels: string; snoozed_until: string | null; revision: number; deleted: number; last_mutation_seq: number; is_read: number; is_starred: number }
+type StoredMessageSummary = MessageSummary & { bodyFallbackRevision?: number }
 type BlobRow = { id: string; owner: string; account: string; generation: number; data: string; content: Uint8Array | null; message_id: string | null; attachment_id: string | null }
 type DataRow = { id: string; owner: string; account: string; data: string }
 type OperationRow = { seq: number; id: string; owner: string; account: string; generation: number; status: Operation['status']; type: Operation['type']; data: string; payload: string; fingerprint: string; key: string; lease: string | null; lease_until: number; next_at: number }
@@ -67,6 +68,11 @@ function text(value: unknown, field: string, max = 255): string {
 }
 
 export function createInbox(options: InboxOptions): Inbox {
+  const syncInterval = options.syncIntervalMs ?? 15_000
+  const idleSyncInterval = options.idleSyncIntervalMs ?? Math.max(120_000, syncInterval)
+  if (!Number.isSafeInteger(idleSyncInterval) || idleSyncInterval < syncInterval || idleSyncInterval < 1) {
+    throw new InboxError('VALIDATION', 'The idle sync interval must be an integer at least as large as the sync interval.')
+  }
   const defaultPolicy: Policy = { remoteImages: false, undoSendSeconds: 10, ...options.defaultPolicy }
   if (Object.keys(defaultPolicy).some(key => !['remoteImages', 'undoSendSeconds'].includes(key)) ||
     typeof defaultPolicy.remoteImages !== 'boolean' || !Number.isInteger(defaultPolicy.undoSendSeconds) ||
@@ -186,6 +192,10 @@ export function createInbox(options: InboxOptions): Inbox {
   const syncCompletions = new Map<string, { binding: string; batch: NonNullable<MailboxSyncStatus['lastBatch']> }>()
   const SYNC_COMPLETIONS = 1000
   const listeners = new Map<string, Set<() => void>>()
+  const interactiveCounts = new Map<string, number>()
+  const lastActivityAt = new Map<string, number>()
+  const lastWakeAt = new Map<string, number>()
+  const waking = new Map<string, Promise<void>>()
   const inventories = new Map<string, MailboxInventory>()
   let inventoryBytes = 0
   const INVENTORY_BYTES = 32 * 1024 * 1024
@@ -1350,20 +1360,28 @@ export function createInbox(options: InboxOptions): Inbox {
     return { body, bodyText, presentation, source }
   }
 
-  function project(id: string): void {
-    const row = db.query<MessageRow, [string]>('SELECT * FROM sdk_messages WHERE id=?').get(id)
-    if (!row || row.deleted) return
+  function project(id: string, onlyIfFlagsChanged = false): boolean {
+    const row = db.query<Pick<MessageRow, 'owner' | 'account' | 'confirmed' | 'local_labels' | 'snoozed_until' | 'deleted' | 'is_read' | 'is_starred' | 'revision'>, [string]>(
+      'SELECT owner,account,confirmed,local_labels,snoozed_until,deleted,is_read,is_starred,revision FROM sdk_messages WHERE id=?').get(id)
+    if (!row || row.deleted) return false
     const account = accountRow(row.owner, row.account)
-    let visible: MessageSummary = { ...JSON.parse(row.confirmed), labelIds: JSON.parse(row.local_labels), snoozedUntil: row.snoozed_until }
+    let visible: StoredMessageSummary = { ...JSON.parse(row.confirmed), labelIds: JSON.parse(row.local_labels), snoozedUntil: row.snoozed_until }
     const pending = db.query<OperationRow, [string, string]>("SELECT * FROM sdk_operations WHERE owner=? AND account=? AND type='mutation' AND status IN ('pending','processing') ORDER BY seq").all(row.owner, row.account)
     for (const op of pending) {
       const payload = JSON.parse(op.payload) as MutationPayload
       if (payload.input.messageIds.includes(id) && !(JSON.parse(op.data) as Operation).results.some(result => result.messageId === id)) visible = applyChanges(visible, payload.perMessageChanges?.[id] ?? payload.input.changes, account)
     }
+    if (onlyIfFlagsChanged && visible.isRead === Boolean(row.is_read) && visible.isStarred === Boolean(row.is_starred)) return false
     const labels = new Set(db.query<{ id: string }, [string, string]>('SELECT id FROM sdk_labels WHERE owner=? AND account=?').all(row.owner, row.account).map(label => label.id))
     visible.labelIds = visible.labelIds.filter(id => labels.has(id))
+    // Legacy rows predate the stored body hash. Keep their current body
+    // validator across a flags-only projection without touching the body.
+    if (onlyIfFlagsChanged && !visible.bodyRevision) {
+      visible.bodyFallbackRevision = db.query<{ revision: number | null }, [string]>("SELECT json_extract(visible,'$.bodyFallbackRevision') revision FROM sdk_messages WHERE id=?").get(id)?.revision ?? row.revision
+    }
     visible.revision = row.revision + 1
     db.query('UPDATE sdk_messages SET visible=?,revision=?,folder=?,is_read=?,is_starred=? WHERE id=?').run(JSON.stringify(visible), visible.revision, visible.folder, Number(visible.isRead), Number(visible.isStarred), id)
+    return true
   }
 
   function persist(row: AccountRow, mail: MailMessage, reason: ChangeEvent['reason'], preferredId?: string, fence = Infinity): string {
@@ -1435,10 +1453,11 @@ export function createInbox(options: InboxOptions): Inbox {
 
   const cachedFacts = new Map<string, NonNullable<MessageSummary['facts']>>()
   function cachedSummary(row: MessageRow): MessageSummary {
-    const value: MessageSummary = JSON.parse(row.visible)
+    const value: StoredMessageSummary = JSON.parse(row.visible)
     value.bodyRevision = createHmac('sha256', options.encryptionKey).update(JSON.stringify([
-      'body-view-v1', epoch, value.accountId, value.id, value.bodyRevision ?? null, value.bodyRevision ? null : value.revision,
+      'body-view-v1', epoch, value.accountId, value.id, value.bodyRevision ?? null, value.bodyRevision ? null : value.bodyFallbackRevision ?? value.revision,
     ])).digest('base64url')
+    if (value.bodyFallbackRevision !== undefined) delete value.bodyFallbackRevision
     return value
   }
   function summary(row: MessageRow): MessageSummary {
@@ -2204,7 +2223,8 @@ export function createInbox(options: InboxOptions): Inbox {
         const backfillCheckpoint: SyncCheckpoint | undefined = backfill ? JSON.parse(backfill.data) : undefined
         let fence: number
         const definition = definitions.get((JSON.parse(row.data) as Account).providerId)
-        const known = definition?.syncHints === false ? undefined : db.query<{ native_id: string; is_read: number; is_starred: number; folder: string }, [string, number]>(
+        const indexedHints = definition?.syncHints === 'states-by-id'
+        const known = definition?.syncHints === false || indexedHints ? undefined : db.query<{ native_id: string; is_read: number; is_starred: number; folder: string }, [string, number]>(
           "SELECT native_id,json_extract(confirmed,'$.isRead') is_read,json_extract(confirmed,'$.isStarred') is_starred,json_extract(confirmed,'$.folder') folder FROM sdk_messages WHERE account=? AND generation=? AND deleted=0").all(id, row.generation)
         const syncOptions = { folder: scope, limit: request.limit ?? 100, ...(selection?.scopes ? { mailboxScopes: selection.scopes } : {}) }
         // Runtime hints are separate from providers' validated operation input.
@@ -2213,6 +2233,18 @@ export function createInbox(options: InboxOptions): Inbox {
           snapshotComplete: !request.reset && (backfillCheckpoint
             ? backfillCheckpoint.initialized && backfillCheckpoint.cursor === null
             : checkpoint.snapshotComplete ?? (Boolean(saved) && checkpoint.initialized && (JSON.parse(row.data) as Account).sync.coverage === 'complete')),
+          ...(indexedHints ? { lookupMessageStates: (ids: readonly string[]) =>
+            db.query<{ id: string; is_read: number; is_starred: number; folder: string; parent: string | null }, [string, string, number]>(`
+              SELECT ids.value id,json_extract(m.confirmed,'$.isRead') is_read,json_extract(m.confirmed,'$.isStarred') is_starred,
+                json_extract(m.confirmed,'$.folder') folder,f.native_id parent
+              FROM json_each(?1) ids
+              LEFT JOIN sdk_messages exact ON exact.account=?2 AND exact.generation=?3 AND exact.native_id=ids.value
+              LEFT JOIN sdk_native_keys k ON k.account=?2 AND k.generation=?3 AND k.native_id=ids.value
+              JOIN sdk_messages m ON m.id=coalesce(exact.id,k.message_id) AND m.account=?2 AND m.generation=?3 AND m.deleted=0
+              LEFT JOIN sdk_folders f ON f.id=json_extract(m.confirmed,'$.folderIds[0]')
+            `).all(JSON.stringify(ids), id, row.generation)
+              .map(message => ({ id: message.id, isRead: Boolean(message.is_read), isStarred: Boolean(message.is_starred),
+                folder: message.folder, parentFolderId: message.parent ?? undefined })) } : {}),
           ...(known ? {
             knownMessageIds: known.map(message => message.native_id),
             knownMessageStates: known.map(message => ({ id: message.native_id, isRead: Boolean(message.is_read), isStarred: Boolean(message.is_starred), folder: message.folder })) } : {}) }
@@ -2232,9 +2264,10 @@ export function createInbox(options: InboxOptions): Inbox {
           providerReturned = true
           if (!current(row)) throw new InboxError('RECONNECT_REQUIRED', 'Account connection changed during synchronization.', 409)
           if (!scopeCurrent()) throw new InboxError('SCOPE_CHANGED', 'Mailbox selection changed during synchronization.', 409)
-          if (!Array.isArray(page.messages) || (page.hasMore && !page.cursor)) throw new InboxError('INVALID_PROVIDER', 'Provider returned an invalid synchronization page.', 502)
-          if (page.hasMore && inputCursor && fingerprint(page.cursor) === fingerprint(inputCursor)) throw new InboxError('INVALID_CURSOR', 'Provider synchronization did not advance.', 502)
+          if (!Array.isArray(page.messages) || (!page.deferred && page.hasMore && !page.cursor)) throw new InboxError('INVALID_PROVIDER', 'Provider returned an invalid synchronization page.', 502)
+          if (!page.deferred && page.hasMore && inputCursor && fingerprint(page.cursor) === fingerprint(inputCursor)) throw new InboxError('INVALID_CURSOR', 'Provider synchronization did not advance.', 502)
           const headRefresh = lane === 'latest' && page.fullSync && !page.recentCursor
+          const retryAfter = page.deferred ? Math.max(1, Number.isFinite(page.deferred.retryAfter) ? page.deferred.retryAfter! : 1) : undefined
           transaction(() => {
             if (!current(row)) throw new InboxError('RECONNECT_REQUIRED', 'Account connection changed.', 409)
             if (!scopeCurrent()) throw new InboxError('SCOPE_CHANGED', 'Mailbox selection changed during synchronization.', 409)
@@ -2244,6 +2277,17 @@ export function createInbox(options: InboxOptions): Inbox {
               && !page.recentCursor && (page.cursor === null || page.cursor.kind === 'page')
             const reason = lane === 'backfill' ? 'backfill' : !checkpoint.initialized || page.fullSync && !completedHeadPoll ? 'initial' : 'arrival'
             for (const message of page.messages) persist(row, message, reason, undefined, fence)
+            if (lane !== 'backfill') for (const patch of page.messageStates ?? []) {
+              type StateRow = Pick<MessageRow, 'id' | 'confirmed' | 'deleted' | 'last_mutation_seq'>
+              const message = db.query<StateRow, [string, number, string]>('SELECT id,confirmed,deleted,last_mutation_seq FROM sdk_messages WHERE account=? AND generation=? AND native_id=?').get(id, row.generation, patch.id)
+                ?? db.query<StateRow, [string, number, string]>('SELECT m.id,m.confirmed,m.deleted,m.last_mutation_seq FROM sdk_native_keys k JOIN sdk_messages m ON m.id=k.message_id AND m.account=k.account AND m.generation=k.generation WHERE k.account=? AND k.generation=? AND k.native_id=?').get(id, row.generation, patch.id)
+              if (!message || message.deleted || message.last_mutation_seq > fence) continue
+              const confirmed: MessageSummary = JSON.parse(message.confirmed)
+              const isRead = patch.isRead ?? confirmed.isRead, isStarred = patch.isStarred ?? confirmed.isStarred
+              if (confirmed.isRead === isRead && confirmed.isStarred === isStarred) continue
+              db.query('UPDATE sdk_messages SET confirmed=? WHERE id=?').run(JSON.stringify({ ...confirmed, isRead, isStarred }), message.id)
+              if (project(message.id, true)) event(owner, 'mail.changed', id, message.id, 'updated')
+            }
             for (const nativeId of page.retiredMessageIds ?? []) {
               const removed = db.query<MessageRow, [string, number, string]>('SELECT * FROM sdk_messages WHERE account=? AND generation=? AND native_id=? AND deleted=0').get(id, row.generation, nativeId)
               if (!removed || lane === 'backfill' || removed.last_mutation_seq > fence) continue
@@ -2264,11 +2308,24 @@ export function createInbox(options: InboxOptions): Inbox {
               if (!removed || lane === 'backfill' || removed.last_mutation_seq > fence) continue
               const value: MessageSummary = JSON.parse(removed.confirmed)
               const folderIds = db.query<{ id: string }, [string, string, string]>('SELECT id FROM sdk_folders WHERE account=? AND (native_id=? OR (json_type(data,\'$.custom\') IS NOT \'true\' AND json_extract(data,\'$.role\')=?))').all(id, scope, scope)
-              value.folderIds = value.folderIds.filter(fid => !folderIds.some(folder => folder.id === fid))
+              const remaining = value.folderIds.filter(fid => !folderIds.some(folder => folder.id === fid))
+              if (value.folder !== scope && remaining.length === value.folderIds.length) continue
+              value.folderIds = remaining
               if (value.folder === scope) value.folder = 'archive'
               db.query('UPDATE sdk_messages SET confirmed=? WHERE id=?').run(JSON.stringify(value), removed.id)
               project(removed.id)
               event(owner, 'mail.changed', id, removed.id)
+            }
+            const account = JSON.parse(accountRow(owner, id).data) as Account
+            if (retryAfter !== undefined) {
+              account.sync.lastSyncAt = new Date(now()).toISOString()
+              const changed = account.sync.problem !== null
+              account.sync.problem = null
+              if (changed) account.revision++
+              db.query('UPDATE sdk_accounts SET data=? WHERE id=?').run(JSON.stringify(account), id)
+              db.query('INSERT INTO sdk_cooldowns VALUES (?,?,0,1) ON CONFLICT(account) DO UPDATE SET next_at=max(next_at,excluded.next_at),hard=1').run(id, now() + retryAfter * 1000)
+              if (changed) event(owner, 'account.updated', id, id)
+              return
             }
             // A page continuation is for this head refresh only. Native history boundaries
             // (including a terminal history/delta/UID cursor) remain durable between polls.
@@ -2277,7 +2334,6 @@ export function createInbox(options: InboxOptions): Inbox {
             if (lane === 'backfill' && !page.hasMore && page.recentCursor) {
               db.query('INSERT INTO sdk_checkpoints VALUES (?,?,?,?,?) ON CONFLICT(account,generation,scope,lane) DO UPDATE SET data=excluded.data').run(id, row.generation, checkpointScope, 'latest', JSON.stringify({ cursor: page.recentCursor, initialized: true, snapshotComplete: true }))
             }
-            const account = JSON.parse(accountRow(owner, id).data) as Account
             // Head pagination says nothing about an already completed backfill. Incremental
             // providers keep their existing coverage semantics and separate history boundary.
             const completedBackfill = headRefresh ? db.query<{ data: string }, [string, number, string]>('SELECT data FROM sdk_checkpoints WHERE account=? AND generation=? AND scope=? AND lane=\'backfill\'').get(id, row.generation, checkpointScope) : undefined
@@ -2292,21 +2348,26 @@ export function createInbox(options: InboxOptions): Inbox {
             account.sync = { lastSyncAt: new Date(now()).toISOString(), coverage, problem: null }
             if (changed) account.revision += 1
             db.query('UPDATE sdk_accounts SET data=? WHERE id=?').run(JSON.stringify(account), id)
-            db.query('DELETE FROM sdk_cooldowns WHERE account=?').run(id)
+            db.query('DELETE FROM sdk_cooldowns WHERE account=? AND (hard=0 OR next_at<=?)').run(id, now())
             if (changed) event(owner, 'account.updated', id, id)
           })
-          synchronized += page.messages.length
+          const processed = page.messages.length + (lane === 'backfill' ? 0 : page.messageStates?.length ?? 0)
+          synchronized += processed
           // Telemetry follows the current selection; it never decides whether a page may commit.
           if (activity.visible && syncActivity.get(key) === activity && current(row) && syncScopeBinding(row, sourceSelection(owner, id)) === binding) {
             const completionKey = `${owner}\0${id}`
             syncCompletions.delete(completionKey)
-            syncCompletions.set(completionKey, { binding, batch: { lane, processed: page.messages.length, completedAt: new Date(now()).toISOString(), hasMore: page.hasMore } })
+            syncCompletions.set(completionKey, { binding, batch: { lane, processed, completedAt: new Date(now()).toISOString(), hasMore: page.hasMore || !!page.deferred } })
             while (syncCompletions.size > SYNC_COMPLETIONS) syncCompletions.delete(syncCompletions.keys().next().value!)
+          }
+          if (retryAfter !== undefined) {
+            try { options.log?.({ code: 'SYNC_DEFERRED', operation: 'sync', diagnostic: { provider: provider.type, retryAfterSeconds: retryAfter } }) } catch { /* The page is already committed. */ }
+            break
           }
           if (!headRefresh || !page.hasMore || batch === 9) break
           inputCursor = page.cursor
         }
-        return { synchronized, hasMore: page.hasMore, state: token(owner, sequence(owner)) }
+        return { synchronized, hasMore: page.hasMore || !!page.deferred, state: token(owner, sequence(owner)) }
       } catch (error) {
         if (error instanceof CredentialError && error.reason === 'revoked') throw error
         if (!current(row)) throw new InboxError('RECONNECT_REQUIRED', 'Account connection changed.', 409)
@@ -2319,7 +2380,7 @@ export function createInbox(options: InboxOptions): Inbox {
             const failures = (cooldown?.failures ?? 0) + 1
             const after = (error instanceof ProviderError || error instanceof CredentialError) && Number.isFinite(error.retryAfter) ? Math.max(0, error.retryAfter!) * 1000 : 0
             const delay = Math.max(after, Math.min(300_000, 1000 * 2 ** failures))
-            db.query('INSERT INTO sdk_cooldowns VALUES (?,?,?,?) ON CONFLICT(account) DO UPDATE SET next_at=excluded.next_at,failures=excluded.failures,hard=excluded.hard').run(id, now() + delay, failures, Number(problem.code === 'RATE_LIMITED'))
+            db.query('INSERT INTO sdk_cooldowns VALUES (?,?,?,?) ON CONFLICT(account) DO UPDATE SET next_at=CASE WHEN hard=1 THEN max(next_at,excluded.next_at) ELSE excluded.next_at END,failures=excluded.failures,hard=max(hard,excluded.hard)').run(id, now() + delay, failures, Number(problem.code === 'RATE_LIMITED'))
           }
           // Only an upstream cursor rejection triggers the existing recovery policy. A
           // locally detected nonadvancing page must keep its last committed checkpoint.
@@ -2339,6 +2400,56 @@ export function createInbox(options: InboxOptions): Inbox {
     })
     syncing.set(key, promise)
     return promise
+  }
+
+  async function syncDueSources(rows: AccountRow[], foregroundWake = false): Promise<void> {
+    const instant = now()
+    const ready = rows.filter(row => {
+      if (!db.query("SELECT 1 FROM sdk_mailboxes WHERE owner=? AND source=? AND json_extract(data,'$.status')='active'").get(row.owner, row.id)) return false
+      const cooldown = db.query<{ next_at: number; hard: number }, [string]>('SELECT next_at,hard FROM sdk_cooldowns WHERE account=?').get(row.id)
+      if (cooldown?.hard) return cooldown.next_at <= instant
+      if (!foregroundWake && cooldown && cooldown.next_at > instant) return false
+      const active = foregroundWake || interactiveCounts.has(row.owner) || instant - (lastActivityAt.get(row.owner) ?? -Infinity) < idleSyncInterval
+      const last = (JSON.parse(row.data) as Account).sync.lastSyncAt
+      return !last || Date.parse(last) + (active ? syncInterval : idleSyncInterval) <= instant
+    })
+    await runtime.runPromise(Effect.forEach(ready, row => Effect.tryPromise({
+      try: async () => {
+        await synchronizeSource(row.owner, row.id, {}, true)
+        if (foregroundWake || stopping || db.query('SELECT 1 FROM sdk_cooldowns WHERE account=? AND hard=1 AND next_at>?').get(row.id, now())) return
+        const checkpointScope = `mailboxes:${sourceSelection(row.owner, row.id).key}:inbox`
+        const backfill = db.query<{ data: string }, [string, number, string]>('SELECT data FROM sdk_checkpoints WHERE account=? AND generation=? AND lane=\'backfill\' AND scope=?').get(row.id, row.generation, checkpointScope)
+        // Only resume explicitly started history. Partial coverage (including a rejected
+        // latest cursor) is not permission to begin another whole-mailbox import.
+        if (backfill && (JSON.parse(backfill.data) as SyncCheckpoint).cursor) {
+          await synchronizeSource(row.owner, row.id, { lane: 'backfill' }, true)
+        }
+      }, catch: failure,
+    }).pipe(Effect.catchAll(error => Effect.sync(() => options.log?.({ code: error.code, operation: 'sync', ...(error.diagnostic ? { diagnostic: error.diagnostic } : {}) })))), { concurrency, discard: true }))
+  }
+
+  function wake(owner: string): void {
+    if (!background.length || stopping || waking.has(owner)) return
+    const instant = now()
+    if (instant - (lastWakeAt.get(owner) ?? -Infinity) < syncInterval) return
+    lastWakeAt.set(owner, instant)
+    const work = new Promise<void>(resolve => { setTimeout(resolve, 0).unref() }).then(async () => {
+      if (stopping) return
+      const rows = db.query<AccountRow, [string]>("SELECT * FROM sdk_accounts WHERE owner=? AND status='connected' ORDER BY rowid").all(owner)
+      await syncDueSources(rows, true)
+    }).catch(error => {
+      const problem = failure(error)
+      options.log?.({ code: problem.code, operation: 'sync' })
+    }).finally(() => { waking.delete(owner) })
+    waking.set(owner, work)
+  }
+
+  function foreground<T>(owner: string, action: () => T | Promise<T>): Promise<T> {
+    return run(action).then(result => {
+      lastActivityAt.set(owner, now())
+      wake(owner)
+      return result
+    })
   }
 
   const inbox: Inbox = {
@@ -2832,7 +2943,7 @@ export function createInbox(options: InboxOptions): Inbox {
       const state = membership(owner, mailboxId, messageId)
       return { ...message, sourceId: message.accountId, memberships: [state] }
     }),
-    setMailboxState: (owner, mailboxId, messageId, input, revision) => run(() => transaction(() => {
+    setMailboxState: (owner, mailboxId, messageId, input, revision) => foreground(owner, () => transaction(() => {
       const box = mailboxRow(owner, mailboxId, true)
       const state = membership(owner, mailboxId, messageId)
       if (state.revision !== revision) throw new InboxError('PRECONDITION_FAILED', 'Mailbox state changed.', 412)
@@ -2846,7 +2957,7 @@ export function createInbox(options: InboxOptions): Inbox {
       event(owner, 'membership.updated', box.source, messageId, 'updated', 'mutation', mailboxId)
       return state
     })),
-    setMailboxStates: (owner, input) => run(() => transaction(() => {
+    setMailboxStates: (owner, input) => foreground(owner, () => transaction(() => {
       ownerId(owner)
       if (!input || Object.keys(input).some(key => !['id', 'targets', 'done', 'snoozedUntil'].includes(key))) throw new InboxError('VALIDATION', 'Invalid mailbox action.')
       text(input.id, 'Action ID', 128)
@@ -2893,7 +3004,7 @@ export function createInbox(options: InboxOptions): Inbox {
       if (!Array.isArray(receipt.states) || receipt.states.length > 500) throw new InboxError('MAILBOX_READ_TOO_LARGE', 'The mailbox receipt exceeds its state budget.', 413)
       return receipt
     }),
-    undoMailboxStates: (owner, id) => run(() => transaction(() => {
+    undoMailboxStates: (owner, id) => foreground(owner, () => transaction(() => {
       ownerId(owner); text(id, 'Action ID', 128)
       const row = db.query<{ data: string; before_states: string }, [string, string]>('SELECT data,before_states FROM sdk_mailbox_actions WHERE owner=? AND id=?').get(owner, id)
       if (!row) throw new InboxError('NOT_FOUND', 'Mailbox action not found.', 404)
@@ -3112,7 +3223,7 @@ export function createInbox(options: InboxOptions): Inbox {
       db.query('DELETE FROM sdk_drafts WHERE owner=? AND id=?').run(owner, id); event(owner, 'draft.updated', draft.accountId, id, 'deleted')
     })),
 
-    submit: (owner, id, input) => run(async () => {
+    submit: (owner, id, input) => foreground(owner, async () => {
       if (options.allowProviderWrites === false) throw new InboxError('PROVIDER_WRITES_DISABLED', 'Provider writes are disabled for this deployment.', 403)
       const intent = { type: 'send', id, revision: input.revision, sendAt: input.sendAt ?? null }
       const previous = replay(owner, input.idempotencyKey, intent); if (previous) return previous
@@ -3158,7 +3269,7 @@ export function createInbox(options: InboxOptions): Inbox {
       })
     }),
 
-    mutate: (owner, input) => run(() => {
+    mutate: (owner, input) => foreground(owner, () => {
       ownerId(owner)
       if (!Array.isArray(input.messageIds) || !input.messageIds.length || input.messageIds.length > 500 || new Set(input.messageIds).size !== input.messageIds.length) throw new InboxError('VALIDATION', 'Select between 1 and 500 unique messages.')
       const intent = { type: 'mutation', ...input, idempotencyKey: undefined }
@@ -3200,7 +3311,7 @@ export function createInbox(options: InboxOptions): Inbox {
       })
     }),
     operation: (owner, id) => run(() => JSON.parse(operationRow(owner, id).data)),
-    cancel: (owner, id) => run(() => transaction(() => {
+    cancel: (owner, id) => foreground(owner, () => transaction(() => {
       const row = operationRow(owner, id); const op = JSON.parse(row.data) as Operation
       if (op.status === 'cancelled') return op
       if (op.status !== 'pending') throw new InboxError('CANNOT_CANCEL', 'The operation has already started.', 409)
@@ -3220,7 +3331,7 @@ export function createInbox(options: InboxOptions): Inbox {
       const at = Math.max(timestamp, (JSON.parse(row.payload) as SendPayload).holdUntil)
       op.sendAt = new Date(at).toISOString(); saveOperation(row, op, at); return op
     })),
-    undo: (owner, id) => run(async () => {
+    undo: (owner, id) => foreground(owner, async () => {
       const row = operationRow(owner, id); const op = JSON.parse(row.data) as Operation
       if (op.status === 'pending') return inbox.cancel(owner, id)
       if (op.type !== 'mutation' || op.status !== 'succeeded') throw new InboxError('CANNOT_UNDO', 'This operation cannot be undone.', 409)
@@ -3290,12 +3401,26 @@ export function createInbox(options: InboxOptions): Inbox {
       const events: ChangeEvent[] = rows.slice(0, limit).map(row => ({ ...JSON.parse(row.data), id: token(owner, row.seq) }))
       return { events, state: hasMore ? events.at(-1)!.id : current, hasMore, resetRequired: false }
     }),
-    subscribe: (owner, listener) => {
+    subscribe: (owner, listener, { interactive = false } = {}) => {
       ownerId(owner)
       if (closed || stopping) throw new InboxError('CLOSED', 'The inbox instance is closed.', 503)
       let set = listeners.get(owner); if (!set) { set = new Set(); listeners.set(owner, set) }
-      set.add(listener)
-      return () => { set!.delete(listener); if (!set!.size) listeners.delete(owner) }
+      const notify = () => listener()
+      set.add(notify)
+      if (interactive) {
+        const count = interactiveCounts.get(owner) ?? 0
+        interactiveCounts.set(owner, count + 1)
+        if (count === 0) wake(owner)
+      }
+      return () => {
+        if (!set!.delete(notify)) return
+        if (!set!.size) listeners.delete(owner)
+        if (interactive) {
+          const count = interactiveCounts.get(owner)!
+          if (count === 1) interactiveCounts.delete(owner)
+          else interactiveCounts.set(owner, count - 1)
+        }
+      }
     },
     runDue: () => {
       if (due) return due
@@ -3308,24 +3433,8 @@ export function createInbox(options: InboxOptions): Inbox {
     poll: () => {
       if (polling) return polling
       polling = run(async () => {
-        const rows = db.query<AccountRow, []>("SELECT * FROM sdk_accounts WHERE status='connected' ORDER BY rowid").all().filter(row => {
-          if (!db.query("SELECT 1 FROM sdk_mailboxes WHERE owner=? AND source=? AND json_extract(data,'$.status')='active'").get(row.owner, row.id)) return false
-          const last = (JSON.parse(row.data) as Account).sync.lastSyncAt
-          const cooldown = db.query<{ next_at: number }, [string]>('SELECT next_at FROM sdk_cooldowns WHERE account=?').get(row.id)
-          return (!last || Date.parse(last) + (options.syncIntervalMs ?? 15_000) <= now()) && (!cooldown || cooldown.next_at <= now())
-        })
-        await runtime.runPromise(Effect.forEach(rows, row => Effect.tryPromise({
-          try: async () => {
-            await synchronizeSource(row.owner, row.id, {}, true)
-            const checkpointScope = `mailboxes:${sourceSelection(row.owner, row.id).key}:inbox`
-            const backfill = db.query<{ data: string }, [string, number, string]>('SELECT data FROM sdk_checkpoints WHERE account=? AND generation=? AND lane=\'backfill\' AND scope=?').get(row.id, row.generation, checkpointScope)
-            // Only resume explicitly started history. Partial coverage (including a rejected
-            // latest cursor) is not permission to begin another whole-mailbox import.
-            if (backfill && (JSON.parse(backfill.data) as SyncCheckpoint).cursor) {
-              await synchronizeSource(row.owner, row.id, { lane: 'backfill' }, true)
-            }
-          }, catch: failure,
-        }).pipe(Effect.catchAll(error => Effect.sync(() => options.log?.({ code: error.code, operation: 'sync', ...(error.diagnostic ? { diagnostic: error.diagnostic } : {}) })))), { concurrency, discard: true }))
+        const rows = db.query<AccountRow, []>("SELECT * FROM sdk_accounts WHERE status='connected' ORDER BY rowid").all()
+        await syncDueSources(rows)
       }).finally(() => { polling = undefined })
       return polling
     },
@@ -3333,7 +3442,7 @@ export function createInbox(options: InboxOptions): Inbox {
       if (background.length || closed || stopping) return
       const job = Effect.tryPromise({ try: () => inbox.runDue(), catch: failure }).pipe(Effect.catchAll(error => Effect.sync(() => options.log?.({ code: error.code, operation: 'jobs' }))))
       const sync = Effect.tryPromise({ try: () => inbox.poll(), catch: failure }).pipe(Effect.catchAll(error => Effect.sync(() => options.log?.({ code: error.code, operation: 'sync' }))))
-      background = [runtime.runFork(job.pipe(Effect.repeat(Schedule.spaced(1000)))), runtime.runFork(sync.pipe(Effect.repeat(Schedule.spaced(Math.max(100, options.syncIntervalMs ?? 15_000)))))]
+      background = [runtime.runFork(job.pipe(Effect.repeat(Schedule.spaced(1000)))), runtime.runFork(sync.pipe(Effect.repeat(Schedule.spaced(Math.max(100, syncInterval)))))]
     },
     close: async () => {
       if (closed || stopping) return
@@ -3342,7 +3451,7 @@ export function createInbox(options: InboxOptions): Inbox {
       await media.close()
       for (const controller of controllers.values()) controller.abort()
       await Effect.runPromise(Fiber.interruptAll(background))
-      await Promise.allSettled([due, polling, ...syncing.values(), ...refreshes.values(), ...credentialUpdates].filter(Boolean))
+      await Promise.allSettled([due, polling, ...waking.values(), ...syncing.values(), ...refreshes.values(), ...credentialUpdates].filter(Boolean))
       await Promise.allSettled(disconnecting)
       await runtime.runPromise(Environment)
       await runtime.dispose()
