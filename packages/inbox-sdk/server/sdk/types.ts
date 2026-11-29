@@ -50,6 +50,10 @@ export interface KnownMessageState {
   isStarred: boolean
   folder?: MailFolder
   parentFolderId?: string
+  subject?: string
+  receivedAt?: string
+  hasAttachments?: boolean
+  body?: { bodyHtml: string; bodyText: string }
 }
 
 /** SDK runtime hints; separate from a provider's validated operation options. */
@@ -64,7 +68,7 @@ export interface SyncContext {
   /** Last confirmed upstream flags/folder, not optimistic state or mailbox-local Done/snooze. */
   knownMessageStates?: KnownMessageState[]
   /** Read confirmed state by bounded delta IDs, including native aliases. */
-  lookupMessageStates?: (ids: readonly string[]) => KnownMessageState[]
+  lookupMessageStates?: (ids: readonly string[], includeBodyFor?: readonly string[]) => KnownMessageState[]
 }
 
 export interface SyncOptions extends SyncContext {
@@ -226,6 +230,7 @@ export type ProviderErrorCode =
   | 'VALIDATION'
   | 'NETWORK'
   | 'UPSTREAM'
+  | 'SEND_NOT_DISPATCHED'
 
 export interface ProviderErrorOptions {
   status?: number
@@ -311,6 +316,13 @@ export class ProviderCursorExpiredError extends ProviderError {
 export class ProviderMutationError extends ProviderError {
   constructor(provider: InboxProviderType, readonly confirmedMessage?: MailMessage, readonly sourceRetired = false) {
     super(provider, 'UPSTREAM', 'The mailbox change was only partly confirmed. Synchronize before trying again.')
+  }
+}
+
+/** No delivery occurred, but earlier remote draft steps must not be replayed. */
+export class ProviderSendNotDispatchedError extends ProviderError {
+  constructor(provider: InboxProviderType, cause: unknown) {
+    super(provider, 'SEND_NOT_DISPATCHED', 'The provider did not send the message.', { cause })
   }
 }
 

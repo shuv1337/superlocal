@@ -665,7 +665,8 @@ export interface Inbox {
   updateDraft(owner: string, id: string, input: Partial<DraftInput>, revision: number): Promise<Draft>
   deleteDraft(owner: string, id: string, revision: number): Promise<void>
   submit(owner: string, id: string, input: { revision: number; idempotencyKey: string; sendAt?: string }): Promise<Operation>
-  mutate(owner: string, input: MutationInput): Promise<Operation>
+  /** Background is a trusted in-process option; HTTP callers always count as foreground. */
+  mutate(owner: string, input: MutationInput, options?: { background?: boolean }): Promise<Operation>
   operation(owner: string, id: string): Promise<Operation>
   cancel(owner: string, id: string): Promise<Operation>
   reschedule(owner: string, id: string, sendAt: string): Promise<Operation>

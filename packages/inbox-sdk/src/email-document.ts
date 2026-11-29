@@ -14,17 +14,13 @@ export function renderEmailDocument(
 ): { html: string; blockedImages: number } {
   const rich = message.bodyFormat === 'text' ? undefined : message.bodyDocument
   const document = parseDocument(rich?.html ?? message.bodyHtml)
-  const root = document.children.find(node => DomUtils.isTag(node) && node.name === 'html')
-  const html = root && DomUtils.isTag(root) ? root : element('<html></html>')
-  const source = root ? html : document
-  const body = source.children.find(node => DomUtils.isTag(node) && node.name === 'body')
-  if (body) {
-    if (source !== html) DomUtils.appendChild(html, body)
-  } else {
-    const wrapper = element('<body></body>')
-    for (const node of [...source.children]) DomUtils.appendChild(wrapper, node)
-    DomUtils.appendChild(html, wrapper)
-  }
+  const root = document.children.filter(DomUtils.isTag).find(node => node.name === 'html')
+  const html = root ?? element('<html></html>')
+  const siblings = document.children.flatMap(node => node === root ? root.children : [node])
+  const body = siblings.filter(DomUtils.isTag).find(node => node.name === 'body') ?? element('<body></body>')
+  const content = siblings.flatMap(node => node === body ? body.children : [node])
+  for (const node of content) if (node.type !== 'directive') DomUtils.appendChild(body, node)
+  if (body.parent !== html) DomUtils.appendChild(html, body)
 
   const size = FONT_SIZE[options.fontSize ?? 'Medium']
   const styles = rich?.styles.replace(/<\/style/gi, '<\\/style') ?? ''
@@ -48,8 +44,14 @@ export function renderEmailDocument(
   DomUtils.prependChild(html, head)
 
   const isQuote = (node: typeof html.children[number]) => DomUtils.isTag(node) && node.attribs['data-inbox-quoted-history'] === 'true'
+  const inDisclosure = (node: typeof html.children[number]) => {
+    for (let parent = node.parent; parent; parent = parent.parent) {
+      if (DomUtils.isTag(parent) && parent.name === 'details' && 'data-inbox-disclosure' in parent.attribs) return true
+    }
+    return false
+  }
   for (const first of DomUtils.findAll(isQuote, html.children)) {
-    if (first.parent && DomUtils.isTag(first.parent) && 'data-inbox-disclosure' in first.parent.attribs) continue
+    if (inDisclosure(first)) continue
     const disclosure = element('<details data-inbox-disclosure><summary><span>Show quoted text</span><span>Hide quoted text</span></summary></details>')
     DomUtils.prepend(first, disclosure)
     for (let node: typeof first.next = first; node && (isQuote(node) || node.type === 'comment' || node.type === 'text' && !node.data.trim());) {

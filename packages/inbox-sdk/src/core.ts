@@ -40,7 +40,7 @@ function failure(error: unknown): InboxError {
   if (error instanceof InboxError) return error
   if (error instanceof ProviderError) {
     const status = { AUTHENTICATION: 409, AUTHORIZATION: 403, NOT_FOUND: 404, RATE_LIMITED: 429,
-      INVALID_CURSOR: 409, UNSUPPORTED_OPERATION: 409, VALIDATION: 400, NETWORK: 502, UPSTREAM: 502 }[error.code]
+      INVALID_CURSOR: 409, UNSUPPORTED_OPERATION: 409, VALIDATION: 400, NETWORK: 502, UPSTREAM: 502, SEND_NOT_DISPATCHED: 502 }[error.code]
     const issue = new InboxError(error.code, `Mailbox operation failed: ${error.code.toLowerCase().replaceAll('_', ' ')}.`, status, error.retryable)
     // Operator diagnostics only: a fixed-vocabulary request class and the upstream's own error code.
     const upstream = (error.details as { error?: { code?: unknown } } | undefined)?.error?.code
@@ -1939,7 +1939,7 @@ export function createInbox(options: InboxOptions): Inbox {
     } catch (error) {
       op = JSON.parse(operationRow(row.owner, row.id).data) as Operation
       const issue = failure(error)
-      const definitelyRejected = ['AUTHENTICATION','AUTHORIZATION','VALIDATION','NOT_FOUND','UNSUPPORTED_OPERATION','RATE_LIMITED','CREDENTIALS_UNAVAILABLE','CREDENTIALS_REVOKED'].includes(issue.code)
+      const definitelyRejected = ['AUTHENTICATION','AUTHORIZATION','VALIDATION','NOT_FOUND','UNSUPPORTED_OPERATION','RATE_LIMITED','CREDENTIALS_UNAVAILABLE','CREDENTIALS_REVOKED','SEND_NOT_DISPATCHED'].includes(issue.code)
       transaction(() => {
         if (!ownsLease(row)) return
         const unknownSend = row.type === 'send' && dispatched && !definitelyRejected
@@ -2233,18 +2233,21 @@ export function createInbox(options: InboxOptions): Inbox {
           snapshotComplete: !request.reset && (backfillCheckpoint
             ? backfillCheckpoint.initialized && backfillCheckpoint.cursor === null
             : checkpoint.snapshotComplete ?? (Boolean(saved) && checkpoint.initialized && (JSON.parse(row.data) as Account).sync.coverage === 'complete')),
-          ...(indexedHints ? { lookupMessageStates: (ids: readonly string[]) =>
-            db.query<{ id: string; is_read: number; is_starred: number; folder: string; parent: string | null }, [string, string, number]>(`
+          ...(indexedHints ? { lookupMessageStates: (ids: readonly string[], includeBodyFor: readonly string[] = []) =>
+            db.query<{ id: string; is_read: number; is_starred: number; folder: string; parent: string | null; subject: string; received_at: string; has_attachments: number; body: string | null }, [string, string, number, string]>(`
               SELECT ids.value id,json_extract(m.confirmed,'$.isRead') is_read,json_extract(m.confirmed,'$.isStarred') is_starred,
-                json_extract(m.confirmed,'$.folder') folder,f.native_id parent
+                json_extract(m.confirmed,'$.folder') folder,f.native_id parent,m.subject,m.received_at,
+                json_extract(m.confirmed,'$.hasAttachments') has_attachments,
+                CASE WHEN ids.value IN (SELECT value FROM json_each(?4)) THEN m.body END body
               FROM json_each(?1) ids
               LEFT JOIN sdk_messages exact ON exact.account=?2 AND exact.generation=?3 AND exact.native_id=ids.value
               LEFT JOIN sdk_native_keys k ON k.account=?2 AND k.generation=?3 AND k.native_id=ids.value
               JOIN sdk_messages m ON m.id=coalesce(exact.id,k.message_id) AND m.account=?2 AND m.generation=?3 AND m.deleted=0
               LEFT JOIN sdk_folders f ON f.id=json_extract(m.confirmed,'$.folderIds[0]')
-            `).all(JSON.stringify(ids), id, row.generation)
+            `).all(JSON.stringify(ids), id, row.generation, JSON.stringify(includeBodyFor))
               .map(message => ({ id: message.id, isRead: Boolean(message.is_read), isStarred: Boolean(message.is_starred),
-                folder: message.folder, parentFolderId: message.parent ?? undefined })) } : {}),
+                folder: message.folder, parentFolderId: message.parent ?? undefined, subject: message.subject, receivedAt: message.received_at,
+                hasAttachments: Boolean(message.has_attachments), ...(message.body === null ? {} : { body: JSON.parse(message.body) }) })) } : {}),
           ...(known ? {
             knownMessageIds: known.map(message => message.native_id),
             knownMessageStates: known.map(message => ({ id: message.native_id, isRead: Boolean(message.is_read), isStarred: Boolean(message.is_starred), folder: message.folder })) } : {}) }
@@ -2377,10 +2380,15 @@ export function createInbox(options: InboxOptions): Inbox {
           const account = JSON.parse(accountRow(owner, id).data) as Account
           account.sync.problem = problem.code
           if (problem.retryable) {
-            const failures = (cooldown?.failures ?? 0) + 1
+            const instant = now()
+            const hard = Number(problem.code === 'RATE_LIMITED')
+            const expiredHard = cooldown?.hard && cooldown.next_at <= instant
+            const failures = (!hard && expiredHard ? 0 : cooldown?.failures ?? 0) + 1
             const after = (error instanceof ProviderError || error instanceof CredentialError) && Number.isFinite(error.retryAfter) ? Math.max(0, error.retryAfter!) * 1000 : 0
             const delay = Math.max(after, Math.min(300_000, 1000 * 2 ** failures))
-            db.query('INSERT INTO sdk_cooldowns VALUES (?,?,?,?) ON CONFLICT(account) DO UPDATE SET next_at=CASE WHEN hard=1 THEN max(next_at,excluded.next_at) ELSE excluded.next_at END,failures=excluded.failures,hard=max(hard,excluded.hard)').run(id, now() + delay, failures, Number(problem.code === 'RATE_LIMITED'))
+            db.query(`INSERT INTO sdk_cooldowns VALUES (?1,?2,?3,?4) ON CONFLICT(account) DO UPDATE SET
+              next_at=CASE WHEN hard=1 AND next_at>?5 THEN max(next_at,excluded.next_at) ELSE excluded.next_at END,
+              failures=excluded.failures,hard=CASE WHEN hard=1 AND next_at>?5 THEN 1 ELSE excluded.hard END`).run(id, instant + delay, failures, hard, instant)
           }
           // Only an upstream cursor rejection triggers the existing recovery policy. A
           // locally detected nonadvancing page must keep its last committed checkpoint.
@@ -2400,6 +2408,11 @@ export function createInbox(options: InboxOptions): Inbox {
     })
     syncing.set(key, promise)
     return promise
+  }
+
+  function logSyncFailure(error: InboxError): void {
+    try { options.log?.({ code: error.code, operation: 'sync', ...(error.diagnostic ? { diagnostic: error.diagnostic } : {}) }) }
+    catch { /* A diagnostic sink cannot interrupt background synchronization. */ }
   }
 
   async function syncDueSources(rows: AccountRow[], foregroundWake = false): Promise<void> {
@@ -2425,7 +2438,7 @@ export function createInbox(options: InboxOptions): Inbox {
           await synchronizeSource(row.owner, row.id, { lane: 'backfill' }, true)
         }
       }, catch: failure,
-    }).pipe(Effect.catchAll(error => Effect.sync(() => options.log?.({ code: error.code, operation: 'sync', ...(error.diagnostic ? { diagnostic: error.diagnostic } : {}) })))), { concurrency, discard: true }))
+    }).pipe(Effect.catchAll(error => Effect.sync(() => logSyncFailure(error)))), { concurrency, discard: true }))
   }
 
   function wake(owner: string): void {
@@ -2437,15 +2450,14 @@ export function createInbox(options: InboxOptions): Inbox {
       if (stopping) return
       const rows = db.query<AccountRow, [string]>("SELECT * FROM sdk_accounts WHERE owner=? AND status='connected' ORDER BY rowid").all(owner)
       await syncDueSources(rows, true)
-    }).catch(error => {
-      const problem = failure(error)
-      options.log?.({ code: problem.code, operation: 'sync' })
-    }).finally(() => { waking.delete(owner) })
+    }).catch(error => logSyncFailure(failure(error))).finally(() => { waking.delete(owner) })
     waking.set(owner, work)
   }
 
-  function foreground<T>(owner: string, action: () => T | Promise<T>): Promise<T> {
-    return run(action).then(result => {
+  function foreground<T>(owner: string, action: () => T | Promise<T>, background = false): Promise<T> {
+    const result = run(action)
+    if (background) return result
+    return result.then(result => {
       lastActivityAt.set(owner, now())
       wake(owner)
       return result
@@ -3269,7 +3281,7 @@ export function createInbox(options: InboxOptions): Inbox {
       })
     }),
 
-    mutate: (owner, input) => foreground(owner, () => {
+    mutate: (owner, input, { background = false } = {}) => foreground(owner, () => {
       ownerId(owner)
       if (!Array.isArray(input.messageIds) || !input.messageIds.length || input.messageIds.length > 500 || new Set(input.messageIds).size !== input.messageIds.length) throw new InboxError('VALIDATION', 'Select between 1 and 500 unique messages.')
       const intent = { type: 'mutation', ...input, idempotencyKey: undefined }
@@ -3309,7 +3321,7 @@ export function createInbox(options: InboxOptions): Inbox {
         for (const row of rows) { projectMutation(op, row.id); event(owner, 'mail.changed', account.id, row.id) }
         return op
       })
-    }),
+    }, background),
     operation: (owner, id) => run(() => JSON.parse(operationRow(owner, id).data)),
     cancel: (owner, id) => foreground(owner, () => transaction(() => {
       const row = operationRow(owner, id); const op = JSON.parse(row.data) as Operation
@@ -3441,7 +3453,7 @@ export function createInbox(options: InboxOptions): Inbox {
     start: () => {
       if (background.length || closed || stopping) return
       const job = Effect.tryPromise({ try: () => inbox.runDue(), catch: failure }).pipe(Effect.catchAll(error => Effect.sync(() => options.log?.({ code: error.code, operation: 'jobs' }))))
-      const sync = Effect.tryPromise({ try: () => inbox.poll(), catch: failure }).pipe(Effect.catchAll(error => Effect.sync(() => options.log?.({ code: error.code, operation: 'sync' }))))
+      const sync = Effect.tryPromise({ try: () => inbox.poll(), catch: failure }).pipe(Effect.catchAll(error => Effect.sync(() => logSyncFailure(error))))
       background = [runtime.runFork(job.pipe(Effect.repeat(Schedule.spaced(1000)))), runtime.runFork(sync.pipe(Effect.repeat(Schedule.spaced(Math.max(100, syncInterval)))))]
     },
     close: async () => {

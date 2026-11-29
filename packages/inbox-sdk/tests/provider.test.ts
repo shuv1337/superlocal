@@ -2312,6 +2312,85 @@ describe('provider-specific native failures and effective grants', () => {
     } finally { deadline.mockRestore(); await provider.disconnect() }
   })
 
+  test.each([false, true])('Outlook defers Retry-After zero responses with partial progress = %s', async partial => {
+    const calls: string[] = []
+    const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token', fetch: (async input => {
+      const url = new URL(String(input)), id = url.pathname.split('/').at(-1)!
+      if (id === 'delta') return Response.json({ value: [...(partial ? [{ id: 'ready' }] : []), { id: 'gateway' }],
+        '@odata.deltaLink': `${url.origin}${url.pathname}?next=terminal` })
+      calls.push(id)
+      if (id === 'gateway') return new Response(null, { status: 504, headers: { 'Retry-After': '0' } })
+      return Response.json({ id, subject: 'Fictional message' })
+    }) as typeof fetch })
+    try {
+      if (partial) {
+        const page = await provider.sync()
+        expect(page.messages.map(message => message.id)).toEqual(['ready'])
+        expect(page.deferred).toEqual({ retryAfter: 1 })
+        expect(page.cursor?.value).toContain('next=terminal')
+      } else {
+        await expect(provider.sync()).rejects.toMatchObject({ code: 'RATE_LIMITED', retryAfter: 1 })
+      }
+      expect(calls.filter(id => id === 'gateway')).toHaveLength(1)
+    } finally { await provider.disconnect() }
+  })
+
+  test.each([false, true])('Outlook delta acquisition honors the sync deadline during recovery = %s', async recovery => {
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    const deadline = spyOn(AbortSignal, 'timeout').mockImplementation(ms => timeout(ms === 20_000 ? 60 : ms))
+    const requests: string[] = []
+    const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token', fetch: (async (input, init) => {
+      const url = new URL(String(input))
+      const token = url.searchParams.get('token') ?? 'initial'
+      requests.push(token)
+      if (token === 'expired') return new Response(null, { status: 410 })
+      if (url.pathname.endsWith('/mailFolders')) return new Response(null, { status: 429, headers: { 'Retry-After': '10' } })
+      return new Promise<Response>((_resolve, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true }))
+    }) as typeof fetch })
+    try {
+      const cursor = recovery ? 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?token=expired' : null
+      await expect(provider.sync(cursor)).rejects.toMatchObject({ code: 'RATE_LIMITED', retryAfter: 1 })
+      expect(requests).toEqual(recovery ? ['expired', 'initial'] : ['initial'])
+      await failure(() => provider.listFolders(), 'RATE_LIMITED', true)
+      const triggered = requests.length
+      await failure(() => provider.sync(cursor), 'RATE_LIMITED', true)
+      expect(requests).toHaveLength(triggered)
+    } finally { deadline.mockRestore(); await provider.disconnect() }
+  })
+
+  test('Outlook hydrates complete new, draft and moved delta records without detail reads', async () => {
+    const date = '2026-01-02T03:04:05.000Z'
+    const body = { contentType: 'text', content: 'Fictional body' }
+    const record = (id: string) => ({ id, parentFolderId: 'inbox', receivedDateTime: date, subject: id, body,
+      from: { emailAddress: { address: 'sender@example.test' } }, isRead: true })
+    const draft = { ...record('draft'), isDraft: true, from: undefined }
+    const moved = { ...record('moved'), parentFolderId: 'archive' }
+    const fetched: string[] = []
+    const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token', fetch: (async input => {
+      const path = new URL(String(input)).pathname
+      fetched.push(path)
+      return Response.json({ value: [...Array.from({ length: 5 }, (_, i) => record(`new-${i}`)), draft, moved] })
+    }) as typeof fetch })
+    try {
+      const result = await provider.sync(null, {}, { knownMessageStates: [draft, moved].map(({ id, subject }) => ({
+        id, subject, receivedAt: date, folder: 'inbox', isRead: false, isStarred: false,
+      })) })
+      expect(fetched).toEqual(['/v1.0/me/mailFolders/inbox/messages/delta'])
+      expect(result.messages).toHaveLength(7)
+      expect(result.messages.find(message => message.id === 'draft')).toMatchObject({ folder: 'drafts', bodyText: body.content })
+      expect(result.messages.find(message => message.id === 'moved')).toMatchObject({ folder: 'archive', bodyText: body.content })
+      expect(result.messageStates).toBeUndefined()
+    } finally { await provider.disconnect() }
+  })
+
+  test.each([{ isRead: 'true' }, { flag: { flagStatus: 'unknown' } }, { flag: null }])('Outlook rejects malformed delta flags: %j', async fields => {
+    const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token',
+      fetch: (async (_input: RequestInfo | URL) => Response.json({ value: [{ id: 'known', ...fields }] })) as typeof fetch })
+    try {
+      await failure(() => provider.sync(null, { knownMessageStates: [{ id: 'known', isRead: false, isStarred: true }] }), 'UPSTREAM', false)
+    } finally { await provider.disconnect() }
+  })
+
   test('Outlook delta patches confirmed flags without fetching details and hydrates drafts, moves and unseen IDs', async () => {
     const fetched: string[] = []
     const knownMessageStates = ['patched', 'category', 'draft', 'moved', 'edit'].map(id => ({
@@ -2358,7 +2437,7 @@ describe('provider-specific native failures and effective grants', () => {
       finishDraft(Response.json({ id: 'draft' }))
       await Bun.sleep(10)
       expect(writes).toEqual(['POST messages'])
-      await expect(send).rejects.toMatchObject({ code: 'UPSTREAM', retryable: false })
+      await expect(send).rejects.toMatchObject({ code: 'SEND_NOT_DISPATCHED', retryable: false })
       expect(writes).toEqual(['POST messages', 'POST send'])
     } finally { finishDraft(Response.json({ id: 'draft' })); await provider.disconnect() }
   })

@@ -407,6 +407,7 @@ export function createMediaStore(input: {
   async function slot(hostname: string, signal: AbortSignal): Promise<() => void> {
     signal.throwIfAborted()
     if (available(hostname)) return takeSlot(hostname)
+    if (queue.length >= MAX_QUEUED) throw issue('MEDIA_BUSY', 429, true)
     return new Promise((resolve, reject) => {
       const entry = { hostname, resume: () => {
         signal.removeEventListener('abort', cancel)
@@ -448,7 +449,6 @@ export function createMediaStore(input: {
       if (waiters >= MAX_WAITERS) throw issue('MEDIA_BUSY', 429, true)
       let job = jobs.get(resource)
       if (!job) {
-        if (jobs.size >= concurrency + MAX_QUEUED) throw issue('MEDIA_BUSY', 429, true)
         const controller = new AbortController()
         let timer = setTimeout(() => controller.abort(issue('MEDIA_BUSY', 429, true)), queueTimeout)
         const promise = Promise.resolve().then(async () => {

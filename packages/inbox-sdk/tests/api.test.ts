@@ -8,6 +8,7 @@ import { join, relative } from 'node:path'
 import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib'
 import { SaxesParser } from 'saxes'
 import { createInbox } from '../src/core'
+import { renderEmailDocument } from '../src/email-document'
 import { builtInProviders } from '../src/providers'
 import { createInboxApi } from '../src/http'
 import { createInboxClient } from '../src/client'
@@ -1047,6 +1048,22 @@ describe('Google application authentication', () => {
       expect((await (await f.request('/v1/accounts', { cookie: user.sessionCookie })).json())).toHaveLength(3)
     }
   })
+})
+
+test('the standalone email document keeps wrapper siblings in order and collapses nested quoted history only once', () => {
+  const bodyDocument = { styles: '', html: '<p>Preface</p><html lang="en"><p>Before body</p><body dir="ltr"><p>Wrapped</p>'
+    + '<blockquote data-inbox-quoted-history="true">Earlier<div><p data-inbox-quoted-history="true">Nested</p></div></blockquote>'
+    + '</body><p>After body</p></html><p>Trailing</p>' }
+  const document = parseDocument(renderEmailDocument({ bodyDocument, bodyHtml: '', bodyFormat: 'html' }).html)
+  const root = DomUtils.findOne(node => node.name === 'html', document.children)!
+  const body = DomUtils.findOne(node => node.name === 'body', root.children)!
+  expect(root.attribs.lang).toBe('en')
+  expect(body.attribs.dir).toBe('ltr')
+  expect(DomUtils.findAll(node => node.name === 'p', body.children).map(DomUtils.textContent))
+    .toEqual(['Preface', 'Before body', 'Wrapped', 'Nested', 'After body', 'Trailing'])
+  const disclosures = DomUtils.findAll(node => node.name === 'details' && 'data-inbox-disclosure' in node.attribs, body.children)
+  expect(disclosures).toHaveLength(1)
+  expect(DomUtils.textContent(disclosures[0]!)).toContain('EarlierNested')
 })
 
 describe('local performance logging', () => {
@@ -8621,34 +8638,153 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
   })
 
   test('built-in Outlook resolves opaque Graph parent and confirmed state by delta ID after restart', async () => {
-    let updated = false, details = 0
+    let stage: 'seed' | 'flags' | 'sparse' | 'edit' = 'seed', details = 0
     const parentFolderId = 'opaque-folder-graph-id'
     const outlook = builtInProviders.find(provider => provider.id === 'outlook')!
+    const date = new Date(EPOCH).toISOString()
+    const full = (text = 'Fictional Graph text') => ({ id: 'graph-message', parentFolderId, subject: 'Fictional Graph mail',
+      from: { emailAddress: { address: 'sender@example.test' } }, receivedDateTime: date, body: { contentType: 'html', content: `<p>${text}</p>` }, isRead: true })
     const h = await fixture({ providers: [outlook], fetch: (async request => {
       const url = new URL(String(request))
       if (url.pathname.endsWith('/me')) return Response.json({ mail: 'outlook@example.test' })
       if (url.pathname.endsWith('/mailFolders/inbox')) return Response.json({ id: parentFolderId, displayName: 'Inbox' })
       if (url.pathname.endsWith('/messages/delta')) return Response.json({
-        value: [{ id: 'graph-message', parentFolderId, ...(updated ? { isRead: true } : {}) }],
-        '@odata.deltaLink': `${url.origin}${url.pathname}?token=${updated ? 'head-2' : 'head-1'}`,
+        value: [stage === 'seed' ? full() : stage === 'edit' ? full('Edited Graph text')
+          : stage === 'sparse' ? { id: 'graph-message', receivedDateTime: date, subject: full().subject }
+            : { id: 'graph-message', parentFolderId, flag: { flagStatus: 'flagged' } }],
+        '@odata.deltaLink': `${url.origin}${url.pathname}?token=${stage}`,
       })
       if (url.pathname.endsWith('/messages/graph-message')) {
         details++
-        return Response.json({ id: 'graph-message', parentFolderId, subject: 'Fictional Graph mail',
-          from: { emailAddress: { address: 'sender@example.test' } }, receivedDateTime: new Date(EPOCH).toISOString(),
-          body: { contentType: 'html', content: '<p>Fictional Graph text</p>' }, isRead: false })
+        return Response.json({ ...full(), flag: { flagStatus: 'flagged' } })
       }
       throw new Error('Unexpected fictional Graph request')
     }) as typeof fetch })
     const account = await h.inbox.connect('alice', { providerId: 'outlook', credentials: { accessToken: SECRET } })
     await h.inbox.sync('alice', account.id)
-    const message = (await h.page()).items[0]!
-    expect(details).toBe(1)
+    const message = await h.inbox.message('alice', (await h.page()).items[0]!.id)
+    expect(details).toBe(0)
     await h.restart()
-    updated = true
+    stage = 'flags'
+    expect(await h.inbox.sync('alice', account.id)).toMatchObject({ synchronized: 1 })
+    expect(details).toBe(0)
+    stage = 'sparse'
     expect(await h.inbox.sync('alice', account.id)).toMatchObject({ synchronized: 1 })
     expect(details).toBe(1)
-    expect(await h.inbox.message('alice', message.id)).toMatchObject({ isRead: true, bodyRevision: message.bodyRevision, subject: message.subject })
+    expect(await h.inbox.message('alice', message.id)).toMatchObject({ isRead: true, isStarred: true, bodyRevision: message.bodyRevision, bodyHtml: message.bodyHtml, from: message.from })
+    stage = 'edit'
+    await h.inbox.sync('alice', account.id)
+    expect(details).toBe(1)
+    const edited = await h.inbox.message('alice', message.id)
+    expect(edited.bodyHtml).toContain('Edited Graph text')
+    expect(edited.bodyRevision).not.toBe(message.bodyRevision)
+    expect(edited.isStarred).toBe(true)
+  })
+
+  test('Outlook replays the same six-message delta and reaches its terminal checkpoint with three attachment reads per window', async () => {
+    const outlook = builtInProviders.find(provider => provider.id === 'outlook')!
+    const parentFolderId = 'opaque-folder-graph-id'
+    const tokenInputs: Array<string | null> = [], attachments: string[] = []
+    let successfulInWindow = 0, details = 0
+    const page = Array.from({ length: 6 }, (_, index) => ({ id: `mail-${index + 1}`, subject: `Fictional ${index + 1}`, parentFolderId,
+      from: { emailAddress: { address: 'sender@example.test' } }, receivedDateTime: new Date(EPOCH).toISOString(),
+      body: { contentType: 'text', content: 'Fictional body' }, isRead: true, hasAttachments: true }))
+    const h = await fixture({ providers: [outlook], fetch: (async request => {
+      const url = new URL(String(request))
+      if (url.pathname.endsWith('/me')) return Response.json({ mail: 'outlook@example.test' })
+      if (url.pathname.endsWith('/mailFolders/inbox')) return Response.json({ id: parentFolderId, displayName: 'Inbox' })
+      if (url.pathname.endsWith('/messages/delta')) {
+        const token = url.searchParams.get('token')
+        tokenInputs.push(token)
+        return Response.json({ value: token === 'seed' ? page : [], '@odata.deltaLink': `${url.origin}${url.pathname}?token=${token === null ? 'seed' : 'terminal'}` })
+      }
+      if (url.pathname.endsWith('/attachments')) {
+        const id = url.pathname.split('/').at(-2)!
+        attachments.push(id)
+        if (successfulInWindow >= 3) return new Response(null, { status: 504, headers: { 'Retry-After': '0' } })
+        successfulInWindow++
+        return Response.json({ value: [{ id: `attachment-${id}`, name: 'fixture.txt', contentType: 'text/plain', size: 1 }] })
+      }
+      details++
+      return Response.json(page.find(message => url.pathname.endsWith(`/${message.id}`)))
+    }) as typeof fetch })
+    const account = await h.inbox.connect('alice', { providerId: 'outlook', credentials: { accessToken: SECRET } })
+    await h.inbox.sync('alice', account.id)
+    expect(await h.inbox.sync('alice', account.id)).toMatchObject({ synchronized: 3, hasMore: true })
+    expect((await h.page()).total).toBe(3)
+    const beforeReplay = attachments.length
+    expect(attachments.slice(0, 3)).toEqual(['mail-1', 'mail-2', 'mail-3'])
+    await h.restart()
+    h.clock.value += 1000
+    successfulInWindow = 0
+    expect(await h.inbox.sync('alice', account.id)).toMatchObject({ synchronized: 3, hasMore: false })
+    expect(attachments.slice(beforeReplay)).toEqual(['mail-4', 'mail-5', 'mail-6'])
+    expect((await h.page()).total).toBe(6)
+    await h.inbox.sync('alice', account.id)
+    expect(tokenInputs).toEqual([null, 'seed', 'seed', 'terminal'])
+    expect(details).toBe(0)
+  })
+
+  test.each(['attachment', 'gate', 'send'] as const)('Outlook settles the durable draft according to dispatch stage: %s', async stage => {
+    const outlook = builtInProviders.find(provider => provider.id === 'outlook')!
+    const source = { id: 'original', parentFolderId: 'inbox', subject: 'Fictional thread',
+      from: { emailAddress: { address: 'sender@example.test' } }, receivedDateTime: new Date(EPOCH).toISOString(),
+      body: { contentType: 'text', content: 'Fictional original' } }
+    const patched = () => Response.json({ id: 'remote-draft' })
+    const writes: string[] = []
+    const h = await fixture({ providers: [outlook], defaultPolicy: { undoSendSeconds: 0 }, fetch: (async (request, init) => {
+      const url = new URL(String(request)), path = url.pathname
+      const method = init?.method ?? 'GET'
+      if (method !== 'GET') writes.push(path.split('/').at(-1)!)
+      if (path.endsWith('/me')) return Response.json({ mail: 'outlook@example.test' })
+      if (path.endsWith('/mailFolders/inbox')) return Response.json({ id: 'inbox', displayName: 'Inbox' })
+      if (path.endsWith('/mailFolders')) return new Response(null, { status: 429, headers: { 'Retry-After': '15' } })
+      if (path.endsWith('/messages/delta')) return Response.json({ value: [source] })
+      if (path.endsWith('/messages/original')) return Response.json(source)
+      if (path.endsWith('/createReply')) return patched()
+      if (path.endsWith('/remote-draft')) { if (stage === 'gate') await patchGate.wait(); return patched() }
+      if (path.endsWith('/attachments') || path.endsWith('/send')) return new Response(null, { status: 504 })
+      throw new Error('Unexpected fictional Graph request')
+    }) as typeof fetch })
+    const patchGate = h.gate(undefined)
+    const account = await h.inbox.connect('alice', { providerId: 'outlook', credentials: { accessToken: SECRET } })
+    await h.inbox.sync('alice', account.id)
+    const original = (await h.page()).items[0]!
+    const attachment = stage === 'attachment' ? await h.inbox.upload('alice', account.id, {
+      filename: 'fictional.txt', contentType: 'text/plain', content: new Uint8Array([65]),
+    }) : null
+    const draft = await h.draft('alice', account.id, { mode: 'reply', sourceMessageId: original.id, bodyText: 'Fictional reply', attachmentIds: attachment ? [attachment.id] : [] })
+    const operation = await h.submit('alice', draft, `outlook-no-replay-${stage}`)
+    const work = h.pending(h.inbox.runDue())
+    if (stage === 'gate') {
+      await bounded(patchGate.entered, 'Graph draft patch before send')
+      await expect(h.inbox.folders('alice', account.id)).rejects.toMatchObject({ code: 'RATE_LIMITED' })
+      patchGate.release()
+    }
+    await work
+    const expected = stage === 'send' ? { status: 'uncertain', problem: { code: 'SEND_UNCERTAIN', retryable: false } }
+      : { status: 'failed', problem: { code: 'SEND_NOT_DISPATCHED', retryable: false } }
+    expect(await h.inbox.operation('alice', operation.id)).toMatchObject({ ...expected, attempts: 1 })
+    await h.restart()
+    h.clock.value += 60_000
+    await h.inbox.runDue()
+    expect(await h.inbox.operation('alice', operation.id)).toMatchObject({ ...expected, attempts: 1 })
+    expect(await h.inbox.draft('alice', draft.id)).toMatchObject({ status: stage === 'send' ? 'submitted' : 'active', bodyText: 'Fictional reply' })
+    expect(writes).toEqual(['createReply', 'remote-draft', ...(stage === 'gate' ? [] : [stage === 'attachment' ? 'attachments' : 'send'])])
+  })
+
+  test('an expired hard Graph cooldown becomes a soft backoff after a network failure', async () => {
+    const h = await fixture()
+    const { account, box } = await h.seed('alice', 'expired-hard')
+    box.nextSync(new ProviderRateLimitError(FULL, undefined, { retryAfter: 9 }))
+    await expect(h.inbox.sync('alice', account.id)).rejects.toMatchObject({ code: 'RATE_LIMITED' })
+    h.clock.value += 9000
+    box.nextSync(new ProviderError(FULL, 'NETWORK', 'Fictional failure', { retryable: true }))
+    await expect(h.inbox.sync('alice', account.id)).rejects.toMatchObject({ code: 'NETWORK' })
+    const db = new Database(h.database, { readonly: true })
+    try { expect(db.query('SELECT hard,failures,next_at FROM sdk_cooldowns WHERE account=?').get(account.id))
+      .toEqual({ hard: 0, failures: 1, next_at: h.clock.value + 2000 }) }
+    finally { db.close() }
   })
 
   test('page-only latest polls stay complete and idle after durable backfill, without losing arrival reasons', async () => {
@@ -8988,7 +9124,7 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
 
   test('only an interactive stream wakes its owner during a held poll; foreground actions wake and passive listeners stay idle', async () => {
     const h = await fixture()
-    const { box } = await h.seed('alice', 'idle-alice')
+    const { account, box } = await h.seed('alice', 'idle-alice')
     const mailbox = (await h.inbox.mailboxes('alice'))[0]!
     const message = (await h.inbox.mailboxMessages('alice', { mailboxIds: [mailbox.id] })).items[0]!
     const bob = await h.connect('bob', 'idle-bob')
@@ -9014,6 +9150,9 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
     await h.inbox.syncMailbox('alice', mailbox.id) // Join any in-flight wake before advancing the clock.
     const before = box.calls.sync.length
     h.clock.value += 60_001
+    const autoLabel = await h.inbox.createLabel('alice', account.id, 'Fictional AI label')
+    await h.inbox.mutate('alice', { messageIds: [message.id], changes: { addLabelIds: [autoLabel.id] }, idempotencyKey: 'background-ai' }, { background: true })
+    await h.inbox.runDue()
     await h.inbox.poll()
     expect(box.calls.sync).toHaveLength(before)
     const actionWake = h.gate(receipt([], 'action-wake'))
@@ -9023,6 +9162,38 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
     expect(box.calls.sync).toHaveLength(before + 1)
     actionWake.release()
     passive()
+  })
+
+  test('a throwing sync logger neither fails polling nor prevents a later owner wake', async () => {
+    const logged = [deferred<void>(), deferred<void>()]
+    let count = 0
+    const h = await fixture({ log: ({ operation }) => {
+      if (operation !== 'sync') return
+      logged[count++]?.resolve()
+      throw new Error('Fictional log sink failure')
+    } })
+    const { box } = await h.seed('alice', 'throwing-sync-log')
+    const mailbox = (await h.inbox.mailboxes('alice'))[0]!
+    const error = () => new ProviderError(FULL, 'NETWORK', 'Fictional failure', { retryable: true })
+    h.clock.value += 120_000
+    box.nextSync(error())
+    await h.inbox.poll()
+    await bounded(logged[0]!.promise, 'failing poll log sink')
+    h.inbox.start()
+    box.nextSync(error())
+    const unsubscribe = h.inbox.subscribe('alice', () => {}, { interactive: true })
+    await bounded(logged[1]!.promise, 'failing wake log sink')
+    unsubscribe()
+    await new Promise<void>(resolve => setTimeout(resolve, 0)) // Let the failed wake release its owner slot.
+    const resumed = h.gate(receipt([], 'sync-after-log-failure'))
+    box.nextSync(resumed.wait)
+    h.clock.value += 60_001
+    const next = h.inbox.subscribe('alice', () => {}, { interactive: true })
+    await bounded(resumed.entered, 'next wake after log failure')
+    resumed.release()
+    await h.inbox.syncMailbox('alice', mailbox.id)
+    next()
+    expect(count).toBe(2)
   })
 
   test('snooze deadlines survive restart, but a newer trash action is never undone by an old wakeup', async () => {
@@ -12328,18 +12499,24 @@ describe('authenticated message media', () => {
     expect(calls).toBe(5)
   })
 
-  test('media queue waits do not start a fetch timer or cache MEDIA_BUSY; other hosts can use free slots', async () => {
+  test('media queue waits do not start a fetch timer or cache MEDIA_BUSY; a full queue leaves free slots for other hosts', async () => {
     const held = deferred<void>(), three = deferred<void>()
+    const saturated = deferred<void>()
     const started: string[] = []
     const schedule = globalThis.setTimeout
-    const activeTimeout = 9_987
+    const activeTimeout = 9_987, queueTimeout = 8_987
+    const queueDeadlines: Array<() => void> = []
     let activeTimers = 0
     const timers = spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: any[]) => void, ms?: number, ...args: any[]) => {
       if (ms === activeTimeout) activeTimers++
+      if (ms === queueTimeout) {
+        queueDeadlines.push(() => callback(...args))
+        if (queueDeadlines.length === 72) saturated.resolve()
+      }
       return schedule(callback, ms, ...args)
     }) as typeof setTimeout)
     try {
-      const h = await fixture({ defaultPolicy: { remoteImages: true }, media: { timeoutMs: activeTimeout, queueTimeoutMs: 100,
+      const h = await fixture({ defaultPolicy: { remoteImages: true }, media: { timeoutMs: activeTimeout, queueTimeoutMs: queueTimeout,
         network: network(async target => {
           const url = new URL(target.url)
           started.push(url.pathname)
@@ -12350,26 +12527,33 @@ describe('authenticated message media', () => {
           return response()
         }),
       } })
-      await h.seed('alice', 'media-host-queue', ['one', 'two', 'three', 'busy', 'independent'].map(name => native(name,
+      const pendingNames = Array.from({ length: 68 }, (_, index) => `queued-${index}`)
+      await h.seed('alice', 'media-host-queue', ['one', 'two', 'three', 'busy', ...pendingNames, 'independent'].map(name => native(name,
         { bodyHtml: `<img src="https://${name === 'independent' ? 'other' : 'slow'}.example.test/${name}.png">` })))
-      const paths = new Map(await Promise.all((await h.page()).items.map(async row =>
+      const paths = new Map(await Promise.all((await h.page('alice', { limit: 100 })).items.map(async row =>
         [row.subject.slice('Subject '.length), resources(await h.inbox.message('alice', row.id))[0]!] as const)))
       const request = (name: string) => h.pending(Promise.resolve(h.request('alice', paths.get(name)!)))
       const active = ['one', 'two', 'three'].map(request)
       await bounded(three.promise, 'three active image fetches to one host')
       expect(activeTimers).toBe(3)
       const busy = request('busy')
+      const pending = pendingNames.map(request)
+      await bounded(saturated.promise, '72 slow-host requests admitted or refused')
       expect((await request('independent')).status).toBe(200)
       expect(activeTimers).toBe(4)
+      // Three active jobs and 64 queued jobs leave five immediate refusals.
+      expect((await Promise.all(pending.slice(63))).map(result => result.status)).toEqual(Array(5).fill(429))
+      queueDeadlines[3]!()
       const failure = await busy
       expect(failure.status).toBe(429)
       expect(await failure.json()).toMatchObject({ code: 'MEDIA_BUSY', retryable: true })
       expect(started).not.toContain('/busy.png')
       expect(activeTimers).toBe(4)
       held.resolve()
-      for (const result of await Promise.all(active)) expect(result.status).toBe(200)
+      for (const result of await Promise.all([...active, ...pending.slice(0, 63)])) expect(result.status).toBe(200)
+      expect(activeTimers).toBe(67)
       expect((await request('busy')).status).toBe(200)
-      expect(activeTimers).toBe(5)
+      expect(activeTimers).toBe(68)
     } finally { held.resolve(); timers.mockRestore() }
   })
 
