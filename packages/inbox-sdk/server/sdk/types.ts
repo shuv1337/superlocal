@@ -44,6 +44,18 @@ export interface SyncCursor {
   metadata?: Record<string, string>
 }
 
+export interface KnownMessageState {
+  id: string
+  isRead: boolean
+  isStarred: boolean
+  folder?: MailFolder
+  parentFolderId?: string
+  subject?: string
+  receivedAt?: string
+  hasAttachments?: boolean
+  body?: { bodyHtml: string; bodyText: string; replyTo?: Participant[] }
+}
+
 /** SDK runtime hints; separate from a provider's validated operation options. */
 export interface SyncContext {
   /** Latest refreshes start at the head; backfill resumes a durable older-page cursor. */
@@ -54,7 +66,9 @@ export interface SyncContext {
    * Providers may intersect this untruncated hint with a bounded page instead of copying it all. */
   knownMessageIds?: string[]
   /** Last confirmed upstream flags/folder, not optimistic state or mailbox-local Done/snooze. */
-  knownMessageStates?: Array<{ id: string; isRead: boolean; isStarred: boolean; folder?: MailFolder }>
+  knownMessageStates?: KnownMessageState[]
+  /** Read confirmed state by bounded delta IDs, including native aliases. */
+  lookupMessageStates?: (ids: readonly string[], includeBodyFor?: readonly string[]) => KnownMessageState[]
 }
 
 export interface SyncOptions extends SyncContext {
@@ -65,6 +79,10 @@ export interface SyncOptions extends SyncContext {
 
 export interface SyncResult {
   messages: MailMessage[]
+  /** Confirmed flag changes for messages whose content did not change. */
+  messageStates?: Array<{ id: string; isRead?: boolean; isStarred?: boolean }>
+  /** Commit available progress, but replay the same input cursor after the delay. */
+  deferred?: { retryAfter?: number }
   threads: MailThread[]
   deletedMessageIds: string[]
   /** Durable continuation for backfill or native incremental history. */
@@ -129,6 +147,11 @@ export interface SendResult {
   sentCopyUnconfirmed?: boolean
 }
 
+export interface SendContext {
+  signal: AbortSignal
+  onDispatch: () => void
+}
+
 export interface MessageMutation {
   isRead?: boolean
   isStarred?: boolean
@@ -184,6 +207,8 @@ export interface InboxProvider {
   readonly type: InboxProviderType
   readonly accountId: string
   readonly capabilities: Readonly<ProviderCapabilities>
+  /** Calls SendContext.onDispatch only when starting the delivery request. */
+  readonly reportsSendDispatch?: boolean
   getAccount(): Promise<MailAccount>
   /** Verified senders and optional selectable receiving scopes; omitted receiving means the whole source.
    * Without this hook the SDK uses getAccount().email and aliases as the sending catalog. */
@@ -195,7 +220,7 @@ export interface InboxProvider {
   getMessage(messageId: string): Promise<MailMessage>
   getThread(threadId: string): Promise<MailThread>
   sync(cursor?: SyncCursor | string | null, options?: SyncOptions, context?: SyncContext): Promise<SyncResult>
-  send(input: SendInput): Promise<SendResult>
+  send(input: SendInput, context?: SendContext): Promise<SendResult>
   mutate(messageId: string, mutation: MessageMutation): Promise<MailMessage | null>
   getAttachment(messageId: string, attachmentId: string, contentId?: string,
     metadata?: Pick<Attachment, 'filename' | 'contentType' | 'inline'>): Promise<AttachmentData>
@@ -212,6 +237,7 @@ export type ProviderErrorCode =
   | 'VALIDATION'
   | 'NETWORK'
   | 'UPSTREAM'
+  | 'SEND_NOT_DISPATCHED'
 
 export interface ProviderErrorOptions {
   status?: number
@@ -283,7 +309,7 @@ export class ProviderNotFoundError extends ProviderError {
 
 export class ProviderRateLimitError extends ProviderError {
   constructor(provider: InboxProviderType, message = 'Provider rate limit exceeded', options: ProviderErrorOptions = {}) {
-    super(provider, 'RATE_LIMITED', message, { ...options, status: options.status ?? 429, retryable: true })
+    super(provider, 'RATE_LIMITED', message, { status: 429, ...options, retryable: true })
   }
 }
 
@@ -297,6 +323,13 @@ export class ProviderCursorExpiredError extends ProviderError {
 export class ProviderMutationError extends ProviderError {
   constructor(provider: InboxProviderType, readonly confirmedMessage?: MailMessage, readonly sourceRetired = false) {
     super(provider, 'UPSTREAM', 'The mailbox change was only partly confirmed. Synchronize before trying again.')
+  }
+}
+
+/** No delivery occurred, but earlier remote draft steps must not be replayed. */
+export class ProviderSendNotDispatchedError extends ProviderError {
+  constructor(provider: InboxProviderType, cause: unknown) {
+    super(provider, 'SEND_NOT_DISPATCHED', 'The provider did not send the message.', { cause })
   }
 }
 

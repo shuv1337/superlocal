@@ -11,6 +11,7 @@
     "./providers": "./src/providers.ts",
     "./client": "./src/client.ts",
     "./http": "./src/http.ts",
+    "./email-document": "./src/email-document.ts",
     "./media": {
       "types": "./src/media.ts",
       "bun": "./src/media.ts",

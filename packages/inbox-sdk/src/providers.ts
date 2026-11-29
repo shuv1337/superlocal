@@ -20,7 +20,7 @@ export const builtInProviders: readonly ProviderDefinition[] = Object.freeze([
     },
   },
   {
-    id: 'outlook', name: 'Outlook', connection: 'oauth',
+    id: 'outlook', name: 'Outlook', connection: 'oauth', syncHints: 'states-by-id',
     scopes: ['offline_access', 'User.Read', 'Mail.ReadWrite', 'Mail.Send'],
     onboarding: { summary: 'Sign in with your Microsoft account', actionLabel: 'Sign in with Microsoft',
       redirectNote: 'You will be sent to Microsoft to approve access, then brought back here while your mail loads.' },

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import { resolve } from 'node:path'
@@ -13,6 +13,7 @@ import { Database } from 'bun:sqlite'
 import { mailPreview } from '../src/mail-preview'
 import type { ProviderDefinition } from '../src/contracts'
 import { ImapProvider, type ImapCredentials } from '../server/sdk/imap'
+import { OutlookProvider } from '../server/sdk/outlook'
 import { discoverMailSources } from '../server/sdk/mail-sources'
 import type {
   InboxProvider, MailMessage, MessageMutation, ProviderCapabilities, ProviderCredentials,
@@ -1328,7 +1329,13 @@ function runProviderContract(profile: ContractProfile): void {
             h.fault!({ status, retryAfter: '7' })
             let caught: any
             try { await h.provider.getMessage(h.rootId) } catch (error) { caught = error }
-            expect(caught).toMatchObject({ code, status, retryable, retryAfter: 7 })
+            if (h.provider.type === 'outlook' && (status === 429 || status === 503)) {
+              expect(caught).toMatchObject({ code: 'RATE_LIMITED', status, retryable: true })
+              expect(caught.retryAfter).toBeGreaterThanOrEqual(7)
+              expect(caught.retryAfter).toBeLessThanOrEqual(9)
+            } else {
+              expect(caught).toMatchObject({ code, status, retryable, retryAfter: 7 })
+            }
           })
         }
         test('malformed upstream JSON is not accepted as empty data', async () => {
@@ -2210,11 +2217,11 @@ describe('provider-specific native failures and effective grants', () => {
 
   test('outlook keeps every Graph call inside the mailbox concurrency budget and reports a content-free failure class', async () => {
     // Exchange Online returns ApplicationThrottled above four concurrent requests per mailbox.
-    const { OutlookProvider } = await import('../server/sdk/outlook')
-    let active = 0, peak = 0, details = 0, throttle = false
+    let active = 0, peak = 0, details = 0, calls = 0, throttle = false
     const release: Array<() => void> = []
     const provider = new OutlookProvider({ accountId: 'fictional-outlook', accessToken: 'fictional-token', fetch: (async (input: string | URL | Request) => {
       const url = new URL(String(input))
+      calls++
       if (url.pathname.endsWith('/messages/delta')) return Response.json({
         value: Array.from({ length: 12 }, (_, index) => ({ id: `changed-${index}`, isRead: true })), '@odata.deltaLink': `${url.origin}/v1.0/me/mailFolders/inbox/messages/delta?token=next` })
       if (throttle) return Response.json({ error: { code: 'ApplicationThrottled', message: 'Fictional throttle' } }, { status: 429, headers: { 'Retry-After': '7' } })
@@ -2239,13 +2246,239 @@ describe('provider-specific native failures and effective grants', () => {
     throttle = true
     let caught: any
     try { await provider.getMessage('changed-0') } catch (error) { caught = error }
-    expect(caught).toMatchObject({ code: 'RATE_LIMITED', status: 429, retryAfter: 7, kind: 'messages', details: { error: { code: 'ApplicationThrottled' } } })
+    expect(caught).toMatchObject({ code: 'RATE_LIMITED', status: 429, kind: 'messages', details: { error: { code: 'ApplicationThrottled' } } })
+    expect(caught.retryAfter).toBeGreaterThanOrEqual(7)
     throttle = false
-    const next = provider.getMessage('changed-1')
-    for (let waited = 0; waited < 200 && !release.length; waited++) await new Promise(resolve => setTimeout(resolve, 1))
-    release.shift()!()
-    expect((await next).id).toBe('changed-1')
-    await provider.disconnect()
+    const before = calls
+    try {
+      await failure(() => provider.getMessage('changed-1'), 'RATE_LIMITED', true)
+      await failure(() => provider.listFolders(), 'RATE_LIMITED', true)
+      await failure(() => provider.getAttachment('changed-1', 'fixed'), 'RATE_LIMITED', true)
+      expect(calls).toBe(before)
+    } finally { await provider.disconnect() }
+  })
+
+  test('Outlook sync retries short throttles at most three times and defers a long throttle with fulfilled items', async () => {
+    const attempts = new Map<string, number>()
+    let partial = false
+    const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token',
+      fetch: (async (input) => {
+        const url = new URL(String(input)), id = url.pathname.split('/').at(-1)!
+        if (id === 'delta') return Response.json({ value: partial ? [{ id: 'ready' }, { id: 'later' }] : [{ id: 'short' }, { id: 'exhausted' }],
+          '@odata.deltaLink': `${url.origin}${url.pathname}?next=1` })
+        const attempt = (attempts.get(id) ?? 0) + 1
+        attempts.set(id, attempt)
+        if (id === 'exhausted' || id === 'short' && attempt < 3) return new Response(null, { status: 429, headers: { 'Retry-After': '0.02' } })
+        if (id === 'later') return new Response(null, { status: 503, headers: { 'Retry-After': '12' } })
+        return Response.json({ id, subject: id, receivedDateTime: '2026-01-02T03:04:05Z' })
+      }) as typeof fetch })
+    try {
+      const first = await provider.sync()
+      expect(first.messages.map(message => message.id)).toEqual(['short'])
+      expect(first.deferred?.retryAfter).toBeGreaterThanOrEqual(1)
+      expect(Object.fromEntries(attempts)).toEqual({ short: 3, exhausted: 3 })
+      await Bun.sleep(45)
+      partial = true
+      const second = await provider.sync()
+      expect(second.messages.map(message => message.id)).toEqual(['ready'])
+      expect(second.deferred?.retryAfter).toBeGreaterThanOrEqual(12)
+      expect(attempts.get('later')).toBe(1)
+      expect(second.cursor?.value).toContain('?next=1')
+    } finally { await provider.disconnect() }
+  })
+
+  test('Outlook sync deadline cancels slow detail reads and keeps completed items', async () => {
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    const deadline = spyOn(AbortSignal, 'timeout').mockImplementation(ms => timeout(ms === 20_000 ? 60 : ms))
+    let interrupted = false, includeReady = true
+    const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token',
+      fetch: (async (input, init) => {
+        const id = new URL(String(input)).pathname.split('/').at(-1)
+        if (id === 'delta') return Response.json({ value: [...(includeReady ? [{ id: 'ready' }] : []), { id: 'slow' }] })
+        if (id === 'ready') return Response.json({ id, receivedDateTime: '2026-01-02T03:04:05Z' })
+        return new Promise<Response>((_resolve, reject) => init!.signal!.addEventListener('abort', () => {
+          interrupted = true
+          reject(init!.signal!.reason)
+        }, { once: true }))
+      }) as typeof fetch })
+    try {
+      const page = await provider.sync()
+      expect(page.messages.map(message => message.id)).toEqual(['ready'])
+      expect(page.deferred).toEqual({ retryAfter: 1 })
+      expect(interrupted).toBe(true)
+      expect(deadline).toHaveBeenCalledWith(20_000)
+      includeReady = false
+      await failure(() => provider.sync(), 'RATE_LIMITED', true)
+    } finally { deadline.mockRestore(); await provider.disconnect() }
+  })
+
+  test.each([false, true])('Outlook defers Retry-After zero responses with partial progress = %s', async partial => {
+    const calls: string[] = []
+    const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token', fetch: (async input => {
+      const url = new URL(String(input)), id = url.pathname.split('/').at(-1)!
+      if (id === 'delta') return Response.json({ value: [...(partial ? [{ id: 'ready' }] : []), { id: 'gateway' }],
+        '@odata.deltaLink': `${url.origin}${url.pathname}?next=terminal` })
+      calls.push(id)
+      if (id === 'gateway') return new Response(null, { status: 504, headers: { 'Retry-After': '0' } })
+      return Response.json({ id, subject: 'Fictional message' })
+    }) as typeof fetch })
+    try {
+      if (partial) {
+        const page = await provider.sync()
+        expect(page.messages.map(message => message.id)).toEqual(['ready'])
+        expect(page.deferred).toEqual({ retryAfter: 1 })
+        expect(page.cursor?.value).toContain('next=terminal')
+      } else {
+        await expect(provider.sync()).rejects.toMatchObject({ code: 'RATE_LIMITED', retryAfter: 1 })
+      }
+      expect(calls.filter(id => id === 'gateway')).toHaveLength(1)
+    } finally { await provider.disconnect() }
+  })
+
+  test.each([false, true])('Outlook delta acquisition honors the sync deadline during recovery = %s', async recovery => {
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    const deadline = spyOn(AbortSignal, 'timeout').mockImplementation(ms => timeout(ms === 20_000 ? 60 : ms))
+    const requests: string[] = []
+    const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token', fetch: (async (input, init) => {
+      const url = new URL(String(input))
+      const token = url.searchParams.get('token') ?? 'initial'
+      requests.push(token)
+      if (token === 'expired') return new Response(null, { status: 410 })
+      if (url.pathname.endsWith('/mailFolders')) return new Response(null, { status: 429, headers: { 'Retry-After': '10' } })
+      return new Promise<Response>((_resolve, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true }))
+    }) as typeof fetch })
+    try {
+      const cursor = recovery ? 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?token=expired' : null
+      await expect(provider.sync(cursor)).rejects.toMatchObject({ code: 'RATE_LIMITED', retryAfter: 1 })
+      expect(requests).toEqual(recovery ? ['expired', 'initial'] : ['initial'])
+      await failure(() => provider.listFolders(), 'RATE_LIMITED', true)
+      const triggered = requests.length
+      await failure(() => provider.sync(cursor), 'RATE_LIMITED', true)
+      expect(requests).toHaveLength(triggered)
+    } finally { deadline.mockRestore(); await provider.disconnect() }
+  })
+
+  test('Outlook hydrates complete new, draft and moved delta records without detail reads', async () => {
+    const date = '2026-01-02T03:04:05.000Z'
+    const body = { contentType: 'text', content: 'Fictional body' }
+    const record = (id: string) => ({ id, parentFolderId: 'inbox', receivedDateTime: date, subject: id, body,
+      from: { emailAddress: { address: 'sender@example.test' } }, isRead: true })
+    const draft = { ...record('draft'), isDraft: true, from: undefined }
+    const moved = { ...record('moved'), parentFolderId: 'archive' }
+    const fetched: string[] = []
+    const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token', fetch: (async input => {
+      const path = new URL(String(input)).pathname
+      fetched.push(path)
+      return Response.json({ value: [...Array.from({ length: 5 }, (_, i) => record(`new-${i}`)), draft, moved] })
+    }) as typeof fetch })
+    try {
+      const result = await provider.sync(null, {}, { knownMessageStates: [draft, moved].map(({ id, subject }) => ({
+        id, subject, receivedAt: date, folder: 'inbox', isRead: false, isStarred: false,
+      })) })
+      expect(fetched).toEqual(['/v1.0/me/mailFolders/inbox/messages/delta'])
+      expect(result.messages).toHaveLength(7)
+      expect(result.messages.find(message => message.id === 'draft')).toMatchObject({ folder: 'drafts', bodyText: body.content })
+      expect(result.messages.find(message => message.id === 'moved')).toMatchObject({ folder: 'archive', bodyText: body.content })
+      expect(result.messageStates).toBeUndefined()
+      const noBodyHint = await provider.sync(null, { knownMessageStates: [{
+        id: 'new-0', subject: 'new-0', receivedAt: date, folder: 'inbox', isRead: true, isStarred: false,
+      }] })
+      expect(noBodyHint.messages.find(message => message.id === 'new-0')?.bodyText).toBe(body.content)
+    } finally { await provider.disconnect() }
+  })
+
+  test.each([{ isRead: 'false' }, { flag: { flagStatus: 'unknown' } }, { flag: null }])('Outlook rejects malformed delta and detail flags: %j', async fields => {
+    const message = { id: 'known', ...fields }
+    const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token',
+      fetch: (async (input: RequestInfo | URL) => Response.json(new URL(String(input)).pathname.endsWith('/delta') ? { value: [message] } : message)) as typeof fetch })
+    try {
+      await failure(() => provider.sync(null, { knownMessageStates: [{ id: 'known', isRead: false, isStarred: true }] }), 'UPSTREAM', false)
+      await failure(() => provider.getMessage(message.id), 'UPSTREAM', false)
+    } finally { await provider.disconnect() }
+  })
+
+  test('Outlook delta patches confirmed flags without fetching details and hydrates drafts, moves and unseen IDs', async () => {
+    const fetched: string[] = []
+    const knownMessageStates = ['patched', 'category', 'draft', 'moved', 'edit'].map(id => ({
+      id, isRead: false, isStarred: false, folder: id === 'draft' ? 'drafts' as const : 'inbox' as const,
+    }))
+    const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token',
+      fetch: (async input => {
+        const id = new URL(String(input)).pathname.split('/').at(-1)!
+        if (id === 'delta') return Response.json({ value: [
+          { id: 'patched', isRead: true }, { id: 'patched', flag: { flagStatus: 'flagged' }, parentFolderId: 'inbox' },
+          { id: 'category', categories: ['Fictional'] }, { id: 'draft', isDraft: true }, { id: 'moved', parentFolderId: 'archive' },
+          { id: 'unseen', receivedDateTime: '2026-01-02T03:04:05Z' }, { id: 'edit', subject: 'Changed subject' },
+        ] })
+        fetched.push(id)
+        return Response.json({ id, receivedDateTime: '2026-01-02T03:04:05Z', isDraft: id === 'draft', subject: `Full ${id}` })
+      }) as typeof fetch })
+    try {
+      const page = await provider.sync(null, {}, { knownMessageStates })
+      expect(page.messageStates).toEqual([{ id: 'patched', isRead: true, isStarred: true }])
+      expect(fetched.sort()).toEqual(['draft', 'edit', 'moved', 'unseen'])
+      expect(page.messages.map(message => message.subject)).toEqual(['Full draft', 'Full moved', 'Full unseen', 'Full edit'])
+      expect((await provider.sync(null, { knownMessageStates })).messageStates).toEqual(page.messageStates)
+    } finally { await provider.disconnect() }
+  })
+
+  test('Outlook send waits for an existing short cooldown after draft creation and does not replay a rejected write', async () => {
+    let finishDraft!: (response: Response) => void
+    const draft = new Promise<Response>(resolve => { finishDraft = resolve })
+    let draftEntered!: () => void
+    const entered = new Promise<void>(resolve => { draftEntered = resolve })
+    const writes: string[] = []
+    const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token',
+      fetch: (async (input, init) => {
+        const id = new URL(String(input)).pathname.split('/').at(-1)!
+      if (id === 'mailFolders') return new Response(null, { status: 429, headers: { 'Retry-After': '0.15' } })
+        writes.push(`${init?.method} ${id}`)
+        if (id === 'messages') { draftEntered(); return draft }
+        return new Response(null, { status: 429, headers: { 'Retry-After': '0' } })
+      }) as typeof fetch })
+    const send = provider.send({ to: 'recipient@example.test', subject: 'Fictional' })
+    try {
+      await entered
+      await failure(() => provider.listFolders(), 'RATE_LIMITED', true)
+      await expect(provider.send({ to: 'recipient@example.test', subject: 'Blocked draft' })).rejects.toMatchObject({ code: 'RATE_LIMITED', retryable: true, status: undefined })
+      finishDraft(Response.json({ id: 'draft' }))
+      await Bun.sleep(10)
+      expect(writes).toEqual(['POST messages'])
+      await expect(send).rejects.toMatchObject({ code: 'SEND_NOT_DISPATCHED', retryable: false })
+      expect(writes).toEqual(['POST messages', 'POST send'])
+    } finally { finishDraft(Response.json({ id: 'draft' })); await provider.disconnect() }
+  })
+
+  test('Outlook binary downloads keep their Graph slots until bytes are consumed and queued reads abort on disconnect', async () => {
+    const bodies: ReadableStreamDefaultController<Uint8Array>[] = []
+    let entered!: () => void
+    const allReading = new Promise<void>(resolve => { entered = resolve })
+    let folderCalls = 0
+    const provider = new OutlookProvider({ accountId: 'outlook', accessToken: 'fictional-token',
+      fetch: (async input => {
+        const id = new URL(String(input)).pathname.split('/').at(-1)
+        if (id === 'mailFolders') { folderCalls++; return Response.json({ value: [] }) }
+        if (id !== '$value') return Response.json({ id, name: 'fixture.bin' })
+        return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+          bodies.push(controller)
+          if (bodies.length === 3) entered()
+        } }))
+    }) as typeof fetch })
+    const downloads = Array.from({ length: 3 }, (_, index) => provider.getAttachment('mail', String(index)))
+    const finishBodies = () => {
+      for (const body of bodies.splice(0)) { body.enqueue(new Uint8Array([42])); body.close() }
+    }
+    try {
+      await allReading
+      const folders = failure(() => provider.listFolders(), 'NETWORK', true)
+      await Bun.sleep(5)
+      expect(folderCalls).toBe(0)
+      await provider.disconnect()
+      await folders
+      expect(folderCalls).toBe(0)
+      finishBodies()
+      for (const download of downloads) await failure(() => download, 'NETWORK', true)
+    } finally { finishBodies(); await provider.disconnect(); await Promise.allSettled(downloads) }
   })
 
   test('outlook delta updates carrying only changed properties are hydrated, never stored as blank messages', async () => {

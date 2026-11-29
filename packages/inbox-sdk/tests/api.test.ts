@@ -8,6 +8,7 @@ import { join, relative } from 'node:path'
 import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib'
 import { SaxesParser } from 'saxes'
 import { createInbox } from '../src/core'
+import { renderEmailDocument } from '../src/email-document'
 import { builtInProviders } from '../src/providers'
 import { createInboxApi } from '../src/http'
 import { createInboxClient } from '../src/client'
@@ -488,8 +489,8 @@ describe('Google application authentication', () => {
     let host = await createLocalHost(config, environment)
     cleanup.push(() => host.close())
     const scopes = new Map<string, string>()
-    const request = (path: string, options: { method?: string; cookie?: string; scope?: string | null; body?: string; origin?: string; headers?: Record<string, string> } = {}) => host.fetch(new Request(`http://localhost:${config.backend.port}${path}`, {
-      method: options.method ?? 'GET', headers: { Origin: options.origin ?? config.web.origin, ...(options.cookie ? { Cookie: options.cookie } : {}),
+    const request = (path: string, options: { method?: string; cookie?: string; scope?: string | null; body?: string; origin?: string | null; headers?: Record<string, string> } = {}) => host.fetch(new Request(`http://localhost:${config.backend.port}${path}`, {
+      method: options.method ?? 'GET', headers: { ...(options.origin === null ? {} : { Origin: options.origin ?? config.web.origin }), ...(options.cookie ? { Cookie: options.cookie } : {}),
         ...((options.scope === undefined ? scopes.get(options.cookie ?? '') : options.scope) ? { 'X-Superlocal-Scope': (options.scope === undefined ? scopes.get(options.cookie ?? '') : options.scope)! } : {}),
         ...(options.body !== undefined ? { 'Content-Type': 'application/json', 'X-Superlocal': '1' } : {}), ...options.headers }, ...(options.body !== undefined ? { body: options.body } : {}),
     }))
@@ -517,7 +518,7 @@ describe('Google application authentication', () => {
     return { root, config, environment, request, begin, login, cookie, ownerFor, get host() { return host }, get exchanges() { return exchanges }, get jwksRequests() { return jwksRequests },
       async restart(next = config) { await host.close(); host = await createLocalHost(next, environment) },
       authDb() { return new Database(join(config.dataDir, config.mode, 'auth.sqlite'), { readonly: true }) },
-      async seed(owner: string, marker: string) {
+      async seed(owner: string, marker: string, html?: string) {
         const store = new MockMailStore(join(config.dataDir, config.mode, 'mock-upstream.sqlite'))
         try {
           seedMockMail(store, owner)
@@ -529,7 +530,7 @@ describe('Google application authentication', () => {
             const scope = { owner, storeId: mailbox.id, accountId: connection.sourceIds[0]! }
             store.linkSource(scope, connection.id)
             store.receive(scope, { from: { name: marker, email: `${marker}@fixture.test` }, to: { name: mailbox.name, email: mailbox.email }, subject: marker,
-              text: `Private ${marker}`, html: `<p>Private ${marker}</p><img src="https://images.example.test/${marker}.png">`, folder: 'inbox',
+              text: `Private ${marker}`, html: html ?? `<p>Private ${marker}</p><img src="https://images.example.test/${marker}.png">`, folder: 'inbox',
               attachments: [{ filename: `${marker}.txt`, contentType: 'text/plain', content: `Attachment ${marker}` }] })
             await host.inbox.folders(owner, scope.accountId)
             let more = true
@@ -799,7 +800,11 @@ describe('Google application authentication', () => {
       expect(await (await f.request('/v1/accounts', { cookie: user.sessionCookie })).json()).toEqual([])
       expect(await (await f.request('/v1/connections', { cookie: user.sessionCookie })).json()).toEqual([])
     }
-    const ca = await f.seed(a.owner!, 'private-a'), cb = await f.seed(b.owner!, 'private-b')
+    const ca = await f.seed(a.owner!, 'private-a', `<html lang="en"><head><style>.note {color: blue}</style></head><body>
+      <p class="note">Private private-a</p><img src="https://images.example.test/photo.png" alt="Photo">
+      <img src="https://images.example.test/pixel.png" width="1" height="1"><img src="cid:not-present">
+      <p class="yahoo-quoted-begin">On Friday, Alice wrote:</p> <blockquote class="iosymail">Old reply</blockquote>
+      </body></html>`), cb = await f.seed(b.owner!, 'private-b')
     expect(ca).toHaveLength(2); expect(cb).toHaveLength(2)
     const aBoxes = await f.host.inbox.mailboxes(a.owner!), bBoxes = await f.host.inbox.mailboxes(b.owner!)
     const aBox = aBoxes[0]!, bBox = bBoxes[0]!
@@ -851,6 +856,37 @@ describe('Google application authentication', () => {
     expect((await f.request(`/v1/drafts/${bDraft.id}`, { method: 'PATCH', cookie: a.sessionCookie, headers: { 'If-Match': '*' }, body: JSON.stringify({ subject: 'No' }) })).status).toBe(404)
     expect((await f.request('/v1/policy', { method: 'PATCH', cookie: a.sessionCookie, body: JSON.stringify({ remoteImages: false }) })).status).toBe(200)
     expect((await (await f.request('/v1/policy', { cookie: b.sessionCookie })).json()).remoteImages).toBe(true)
+    const renderPath = `/host/messages/${aBox.id}/${aMessage.id}/render`
+    const navigation = { cookie: a.sessionCookie, scope: null, origin: null }
+    const rendered = await f.request(`${renderPath}?size=large`, navigation)
+    expect(rendered.status).toBe(200)
+    for (const [header, value] of Object.entries({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'SAMEORIGIN', 'X-Superlocal-Blocked-Images': '1' })) {
+      expect(rendered.headers.get(header)).toBe(value)
+    }
+    for (const directive of ["sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox", "default-src 'none'", "script-src 'none'",
+      "img-src 'self' data:", "form-action 'none'", "frame-ancestors 'self'"]) expect(rendered.headers.get('Content-Security-Policy')).toContain(directive)
+    const document = await rendered.text()
+    expect(document).toContain('Private private-a')
+    expect(document).toContain('font: 17px')
+    expect(document).toContain('.note')
+    expect(document).not.toContain('overflow-y: hidden')
+    expect(document).toContain('Inline image unavailable')
+    expect(document).not.toContain('pixel.png')
+    const disclosures = DomUtils.findAll(node => node.name === 'details', parseDocument(document).children)
+    expect(disclosures).toHaveLength(1)
+    expect(DomUtils.textContent(disclosures[0]!)).toContain('On Friday, Alice wrote: Old reply')
+    expect((await f.host.inbox.mailboxMessage(a.owner!, aBox.id, aMessage.id)).isRead).toBe(aMessage.isRead)
+    expect((await f.request(renderPath)).status).toBe(401)
+    expect((await f.request(renderPath, { cookie: b.sessionCookie, scope: null })).status).toBe(404)
+    expect((await f.request(`/host/messages/${aBox.id}/${bMessage.id}/render`, navigation)).status).toBe(404)
+    expect((await f.request(renderPath, { cookie: a.sessionCookie, scope: b.scope })).status).toBe(409)
+    expect((await f.request(renderPath, { ...navigation, headers: { 'Sec-Fetch-Site': 'cross-site' } })).status).toBe(403)
+    expect((await f.request(renderPath, { cookie: a.sessionCookie, method: 'HEAD' })).status).toBe(405)
+    for (const suffix of ['?size=big', '?size=small&size=large', '?unknown=1', '/']) {
+      expect((await f.request(`${renderPath}${suffix}`, navigation)).status).toBe(400)
+    }
+    expect((await f.request(renderPath.replace('/render', '/%72ender'), navigation)).status).toBe(400)
     const aStream = await f.request('/v1/events', { cookie: a.sessionCookie }), reader = aStream.body!.getReader()
     const ready = new TextDecoder().decode((await reader.read()).value)
     expect(ready).toContain('event: ready'); expect(ready).not.toContain(bMessage.id)
@@ -1012,6 +1048,22 @@ describe('Google application authentication', () => {
       expect((await (await f.request('/v1/accounts', { cookie: user.sessionCookie })).json())).toHaveLength(3)
     }
   })
+})
+
+test('the standalone email document keeps wrapper siblings in order and collapses nested quoted history only once', () => {
+  const bodyDocument = { styles: '', html: '<p>Preface</p><html lang="en"><p>Before body</p><body dir="ltr"><p>Wrapped</p>'
+    + '<blockquote data-inbox-quoted-history="true">Earlier<div><p data-inbox-quoted-history="true">Nested</p></div></blockquote>'
+    + '</body><p>After body</p></html><p>Trailing</p>' }
+  const document = parseDocument(renderEmailDocument({ bodyDocument, bodyHtml: '', bodyFormat: 'html' }).html)
+  const root = DomUtils.findOne(node => node.name === 'html', document.children)!
+  const body = DomUtils.findOne(node => node.name === 'body', root.children)!
+  expect(root.attribs.lang).toBe('en')
+  expect(body.attribs.dir).toBe('ltr')
+  expect(DomUtils.findAll(node => node.name === 'p', body.children).map(DomUtils.textContent))
+    .toEqual(['Preface', 'Before body', 'Wrapped', 'Nested', 'After body', 'Trailing'])
+  const disclosures = DomUtils.findAll(node => node.name === 'details' && 'data-inbox-disclosure' in node.attribs, body.children)
+  expect(disclosures).toHaveLength(1)
+  expect(DomUtils.textContent(disclosures[0]!)).toContain('EarlierNested')
 })
 
 describe('local performance logging', () => {
@@ -1713,7 +1765,11 @@ describe('IMAP host onboarding boundary', () => {
     const config = loadLocalConfig({ configPath, environment: { ...tailscale, SUPERLOCAL_AUTH_TAILSCALE_LOGINS: ' Owner@GitHub ' } })
     expect(config.auth).toEqual(expect.objectContaining({ method: 'tailscale', tailscaleLogins: ['owner@github'] }))
     expect(config.web.allowedOrigins).toEqual([origin])
-    const host = await createLocalHost({ ...config, dataDir: join(root, 'runtime') }, {})
+    const hostConfig = { ...config, dataDir: join(root, 'runtime') }
+    for (const invalid of ['0', '65', '2.5', ' 2', '1e0']) {
+      await expect(createLocalHost(hostConfig, { SUPERLOCAL_MAX_STREAMS_PER_OWNER: invalid })).rejects.toThrow('SUPERLOCAL_MAX_STREAMS_PER_OWNER')
+    }
+    const host = await createLocalHost(hostConfig, { SUPERLOCAL_MAX_STREAMS_PER_OWNER: '1' })
     cleanup.push(() => host.close())
     const base = `http://127.0.0.1:${config.backend.port}`
     const call = (path: string, init: { method?: string; login?: string; cookie?: string } = {}) => host.fetch(new Request(`${base}${path}`, {
@@ -1735,7 +1791,19 @@ describe('IMAP host onboarding boundary', () => {
     // A captured session cookie is useless without the Tailscale identity on the same request.
     expect((await call('/host/config', { cookie })).status).toBe(403)
     expect((await call('/host/config', { login: 'intruder@github', cookie })).status).toBe(403)
-    expect(await (await call('/host/auth', { login: 'owner@github', cookie })).json()).toEqual({ method: 'loopback' })
+    expect(await (await call('/host/auth', { login: 'owner@github', cookie })).json()).toEqual({ method: 'tailscale' })
+    const valid = { login: 'owner@github', cookie }
+    const mailbox = (await host.inbox.mailboxes(host.owner))[0]!
+    const message = (await host.inbox.mailboxMessages(host.owner, { mailboxIds: [mailbox.id], limit: 1 })).items[0]!
+    const render = `/host/messages/${mailbox.id}/${message.id}/render`
+    expect((await call(render, { cookie })).status).toBe(403)
+    expect((await call(render, { login: valid.login })).status).toBe(401)
+    expect((await call(render, valid)).status).toBe(200)
+    const stream = await call('/v1/events', valid)
+    try {
+      expect(stream.status).toBe(200)
+      expect(await (await call('/v1/events', valid)).json()).toMatchObject({ code: 'STREAM_LIMIT' })
+    } finally { await stream.body!.cancel() }
   })
 
   test('onboarding descriptors, configurable provider ids and connect failures derive from SDK definitions, not per-provider host code', async () => {
@@ -2138,7 +2206,7 @@ async function fixture(options: Partial<InboxOptions> & { googleOAuth?: GoogleOA
     requests: [] as Array<{ url: string; method: string; body: string }>,
     issued: [] as Array<{ accessToken: string; idToken: string; refreshToken?: string }>,
   }
-  const logs: Array<{ code: string; operation: string }> = []
+  const logs: Parameters<NonNullable<InboxOptions['log']>>[0][] = []
   const instances = new Set<Inbox>()
   const suppliedConnections = new Set<Database>()
   const releases: Array<() => void> = []
@@ -8500,8 +8568,249 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
     expect(changes.events.filter(event => event.type === 'mail.changed' && event.reason === 'arrival').map(event => event.entityId)).toEqual([arrivalId])
   })
 
+  test('deferred sync commits bodies and state patches without consuming the checkpoint, even across restart', async () => {
+    const h = await fixture()
+    const { account, box } = await h.seed('alice', 'deferred-sync', [native('existing')])
+    const existing = (await h.page()).items[0]!
+    const original = await h.inbox.message('alice', existing.id)
+    const changes = await h.inbox.changes('alice')
+    const originalCursor = (await h.inbox.account('alice', account.id)).sync
+    const partial = receipt([native('completed')], 'uncommitted', { messageStates: [{ id: 'existing', isRead: true, isStarred: true },
+      { id: 'missing', isStarred: true }], fullSync: true, hasMore: true, deferred: { retryAfter: 9 } })
+    box.nextSync(partial)
+    h.clock.value += 1000
+    expect(await h.inbox.sync('alice', account.id)).toMatchObject({ hasMore: true })
+    expect(box.calls.sync).toHaveLength(2)
+    const replayFrom = cursorValue(box.calls.sync[1]!.cursor)
+    expect(replayFrom).not.toBeNull()
+    expect((await h.inbox.account('alice', account.id)).sync).toEqual({ ...originalCursor, lastSyncAt: new Date(h.clock.value).toISOString(), problem: null })
+    expect((await h.page()).items.map(item => item.subject).sort()).toEqual(['Subject completed', 'Subject existing'])
+    expect(await h.inbox.message('alice', existing.id)).toMatchObject({ isRead: true, isStarred: true, bodyRevision: original.bodyRevision, bodyHtml: original.bodyHtml })
+    expect(box.calls.getMessage).toEqual([])
+    expect((await h.inbox.changes('alice', { since: changes.state })).events.filter(event => event.entityId === existing.id))
+      .toMatchObject([{ type: 'mail.changed', change: 'updated' }])
+    expect(h.logs).toContainEqual({ code: 'SYNC_DEFERRED', operation: 'sync', diagnostic: { provider: FULL, retryAfterSeconds: 9 } })
+
+    await h.restart()
+    expect((await h.inbox.message('alice', existing.id)).isStarred).toBe(true)
+    await expect(h.inbox.sync('alice', account.id)).rejects.toMatchObject({ code: 'RATE_LIMITED', retryable: true })
+    expect(box.calls.sync).toHaveLength(2)
+    h.clock.value += 9000
+    box.nextSync(receipt([native('remaining')], 'completed'))
+    expect(await h.inbox.sync('alice', account.id)).toMatchObject({ synchronized: 1, hasMore: false })
+    expect(cursorValue(box.calls.sync[2]!.cursor)).toBe(replayFrom)
+    expect((await h.page()).total).toBe(3)
+    box.nextSync(receipt([], 'quiet'))
+    await h.inbox.sync('alice', account.id)
+    expect(cursorValue(box.calls.sync[3]!.cursor)).toBe('completed')
+  })
+
+  test('state-only sync resolves native aliases and respects backfill and foreground mutation fences', async () => {
+    const h = await fixture()
+    const { account, box } = await h.seed('alice', 'flag-fence')
+    const id = (await h.page()).items[0]!.id
+    const db = new Database(h.database)
+    try {
+      db.query('INSERT INTO sdk_native_keys VALUES (?,?,?,?)').run(account.id, account.generation, 'native-alias', id)
+      db.query("UPDATE sdk_messages SET confirmed=json_remove(confirmed,'$.bodyRevision'),visible=json_remove(visible,'$.bodyRevision') WHERE id=?").run(id)
+    } finally { db.close() }
+    const message = await h.inbox.message('alice', id)
+    box.nextSync(receipt([], 'alias', { messageStates: [{ id: 'native-alias', isStarred: true }] }))
+    await h.sync('alice', account.id)
+    expect(await h.inbox.message('alice', message.id)).toMatchObject({ isStarred: true, bodyRevision: message.bodyRevision })
+    box.nextSync(receipt([], 'backfill', { messageStates: [{ id: 'same', isStarred: false }] }))
+    await h.sync('alice', account.id, { lane: 'backfill' })
+    expect((await h.inbox.message('alice', message.id)).isStarred).toBe(true)
+
+    const held = h.gate(receipt([], 'held', { messageStates: [{ id: 'same', isRead: false, isStarred: false }] }))
+    box.nextSync(held.wait)
+    const sync = h.pending(h.inbox.sync('alice', account.id))
+    await bounded(held.entered, 'state patch fence')
+    const mutation = await h.mutate('alice', [message.id], { isRead: true }, 'flag-fence-read')
+    await h.inbox.runDue()
+    expect((await h.inbox.operation('alice', mutation.id)).status).toBe('succeeded')
+    const before = await h.inbox.message('alice', message.id)
+    const state = await h.inbox.changes('alice')
+    held.release()
+    await sync
+    expect(await h.inbox.message('alice', message.id)).toEqual(before)
+    expect((await h.inbox.changes('alice', { since: state.state })).events.filter(event => event.type === 'mail.changed')).toEqual([])
+  })
+
+  test('built-in Outlook resolves opaque Graph parent and confirmed state by delta ID after restart', async () => {
+    let stage: 'seed' | 'flags' | 'sparse' | 'edit' | 'reply-to' = 'seed', details = 0
+    const parentFolderId = 'opaque-folder-graph-id'
+    const outlook = builtInProviders.find(provider => provider.id === 'outlook')!
+    const date = new Date(EPOCH).toISOString()
+    const full = (text = 'Fictional Graph text') => ({ id: 'graph-message', parentFolderId, subject: 'Fictional Graph mail',
+      from: { emailAddress: { address: 'sender@example.test' } }, receivedDateTime: date, body: { contentType: 'html', content: `<p>${text}</p>` }, isRead: true })
+    const h = await fixture({ providers: [outlook], fetch: (async request => {
+      const url = new URL(String(request))
+      if (url.pathname.endsWith('/me')) return Response.json({ mail: 'outlook@example.test' })
+      if (url.pathname.endsWith('/mailFolders/inbox')) return Response.json({ id: parentFolderId, displayName: 'Inbox' })
+      if (url.pathname.endsWith('/messages/delta')) return Response.json({
+        value: [stage === 'seed' ? full() : stage === 'edit' ? full('Edited Graph text')
+          : stage === 'reply-to' ? { ...full('Edited Graph text'), replyTo: [{ emailAddress: { address: 'reply@example.test' } }] }
+          : stage === 'sparse' ? { id: 'graph-message', receivedDateTime: date, subject: full().subject }
+            : { id: 'graph-message', parentFolderId, flag: { flagStatus: 'flagged' } }],
+        '@odata.deltaLink': `${url.origin}${url.pathname}?token=${stage}`,
+      })
+      if (url.pathname.endsWith('/messages/graph-message')) {
+        details++
+        return Response.json({ ...full(), flag: { flagStatus: 'flagged' } })
+      }
+      throw new Error('Unexpected fictional Graph request')
+    }) as typeof fetch })
+    const account = await h.inbox.connect('alice', { providerId: 'outlook', credentials: { accessToken: SECRET } })
+    await h.inbox.sync('alice', account.id)
+    const message = await h.inbox.message('alice', (await h.page()).items[0]!.id)
+    expect(details).toBe(0)
+    await h.restart()
+    stage = 'flags'
+    expect(await h.inbox.sync('alice', account.id)).toMatchObject({ synchronized: 1 })
+    expect(details).toBe(0)
+    stage = 'sparse'
+    expect(await h.inbox.sync('alice', account.id)).toMatchObject({ synchronized: 1 })
+    expect(details).toBe(1)
+    expect(await h.inbox.message('alice', message.id)).toMatchObject({ isRead: true, isStarred: true, bodyRevision: message.bodyRevision, bodyHtml: message.bodyHtml, from: message.from })
+    stage = 'edit'
+    await h.inbox.sync('alice', account.id)
+    expect(details).toBe(1)
+    const edited = await h.inbox.message('alice', message.id)
+    expect(edited.bodyHtml).toContain('Edited Graph text')
+    expect(edited.bodyRevision).not.toBe(message.bodyRevision)
+    expect(edited.isStarred).toBe(true)
+    stage = 'reply-to'
+    expect(await h.inbox.sync('alice', account.id)).toMatchObject({ synchronized: 1 })
+    expect((await h.inbox.message('alice', message.id)).replyTo?.[0]?.email).toBe('reply@example.test')
+    expect(details).toBe(1)
+  })
+
+  test.each([false, true])('Outlook six-message replay reaches its terminal checkpoint with three attachment reads per window; dangling CID = %s', async dangling => {
+    const outlook = builtInProviders.find(provider => provider.id === 'outlook')!
+    const parentFolderId = 'opaque-folder-graph-id'
+    const tokenInputs: Array<string | null> = [], attachments: string[] = []
+    let successfulInWindow = 0, details = 0
+    const page = Array.from({ length: 6 }, (_, index) => ({ id: `mail-${index + 1}`, subject: `Fictional ${index + 1}`, parentFolderId,
+      from: { emailAddress: { address: 'sender@example.test' } }, receivedDateTime: new Date(EPOCH).toISOString(),
+      body: dangling ? { contentType: 'html', content: '<img src="cid:missing">' } : { contentType: 'text', content: 'Fictional body' },
+      isRead: true, hasAttachments: !dangling }))
+    const h = await fixture({ providers: [outlook], fetch: (async request => {
+      const url = new URL(String(request))
+      if (url.pathname.endsWith('/me')) return Response.json({ mail: 'outlook@example.test' })
+      if (url.pathname.endsWith('/mailFolders/inbox')) return Response.json({ id: parentFolderId, displayName: 'Inbox' })
+      if (url.pathname.endsWith('/messages/delta')) {
+        const token = url.searchParams.get('token')
+        tokenInputs.push(token)
+        return Response.json({ value: token === 'seed' ? page : [], '@odata.deltaLink': `${url.origin}${url.pathname}?token=${token === null ? 'seed' : 'terminal'}` })
+      }
+      if (url.pathname.endsWith('/attachments')) {
+        const id = url.pathname.split('/').at(-2)!
+        attachments.push(id)
+        if (successfulInWindow >= 3) return new Response(null, { status: 504, headers: { 'Retry-After': '0' } })
+        successfulInWindow++
+        return Response.json({ value: dangling ? [] : [{ id: `attachment-${id}`, name: 'fixture.txt', contentType: 'text/plain', size: 1 }] })
+      }
+      details++
+      return Response.json(page.find(message => url.pathname.endsWith(`/${message.id}`)))
+    }) as typeof fetch })
+    const account = await h.inbox.connect('alice', { providerId: 'outlook', credentials: { accessToken: SECRET } })
+    await h.inbox.sync('alice', account.id)
+    expect(await h.inbox.sync('alice', account.id)).toMatchObject({ synchronized: 3, hasMore: true })
+    expect((await h.page()).total).toBe(3)
+    const beforeReplay = attachments.length
+    expect(attachments.slice(0, 3)).toEqual(['mail-1', 'mail-2', 'mail-3'])
+    await h.restart()
+    h.clock.value += 1000
+    successfulInWindow = 0
+    expect(await h.inbox.sync('alice', account.id)).toMatchObject({ synchronized: 3, hasMore: false })
+    expect(attachments.slice(beforeReplay)).toEqual(['mail-4', 'mail-5', 'mail-6'])
+    expect((await h.page()).total).toBe(6)
+    await h.inbox.sync('alice', account.id)
+    expect(tokenInputs).toEqual([null, 'seed', 'seed', 'terminal'])
+    expect(details).toBe(0)
+  })
+
+  test.each(['attachment', 'gate', 'send', 'create-timeout', 'send-timeout'] as const)('Outlook settles the durable draft according to dispatch stage: %s', async stage => {
+    const outlook = builtInProviders.find(provider => provider.id === 'outlook')!
+    const source = { id: 'original', parentFolderId: 'inbox', subject: 'Fictional thread',
+      from: { emailAddress: { address: 'sender@example.test' } }, receivedDateTime: new Date(EPOCH).toISOString(),
+      body: { contentType: 'text', content: 'Fictional original' } }
+    const patched = () => Response.json({ id: 'remote-draft' })
+    const writes: string[] = []
+    const h = await fixture({ providers: [outlook], defaultPolicy: { undoSendSeconds: 0 }, fetch: (async (request, init) => {
+      const url = new URL(String(request)), path = url.pathname
+      const method = init?.method ?? 'GET'
+      if (method !== 'GET') writes.push(path.split('/').at(-1)!)
+      if (path.endsWith('/me')) return Response.json({ mail: 'outlook@example.test' })
+      if (path.endsWith('/mailFolders/inbox')) return Response.json({ id: 'inbox', displayName: 'Inbox' })
+      if (path.endsWith('/mailFolders')) return new Response(null, { status: 429, headers: { 'Retry-After': '15' } })
+      if (path.endsWith('/messages/delta')) return Response.json({ value: [source] })
+      if (path.endsWith('/messages/original')) return Response.json(source)
+      if (path.endsWith('/createReply')) { if (stage === 'create-timeout') await patchGate.wait(); return patched() }
+      if (path.endsWith('/remote-draft')) { if (stage === 'gate') await patchGate.wait(); return patched() }
+      if (path.endsWith('/send') && stage === 'send-timeout') await patchGate.wait()
+      if (path.endsWith('/attachments') || path.endsWith('/send')) return new Response(null, { status: 504 })
+      throw new Error('Unexpected fictional Graph request')
+    }) as typeof fetch })
+    const patchGate = h.gate(undefined)
+    const account = await h.inbox.connect('alice', { providerId: 'outlook', credentials: { accessToken: SECRET } })
+    await h.inbox.sync('alice', account.id)
+    const original = (await h.page()).items[0]!
+    const attachment = stage === 'attachment' ? await h.inbox.upload('alice', account.id, {
+      filename: 'fictional.txt', contentType: 'text/plain', content: new Uint8Array([65]),
+    }) : null
+    const draft = await h.draft('alice', account.id, { mode: 'reply', sourceMessageId: original.id, bodyText: 'Fictional reply', attachmentIds: attachment ? [attachment.id] : [] })
+    const operation = await h.submit('alice', draft, `outlook-no-replay-${stage}`)
+    const deadline = new AbortController()
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    const timers = stage.endsWith('-timeout') ? spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      if (ms !== 30_000) return timeout(ms)
+      timers!.mockRestore()
+      return deadline.signal
+    }) : undefined
+    const work = h.pending(h.inbox.runDue())
+    if (stage === 'gate') {
+      await bounded(patchGate.entered, 'Graph draft patch before send')
+      await expect(h.inbox.folders('alice', account.id)).rejects.toMatchObject({ code: 'RATE_LIMITED' })
+      patchGate.release()
+    }
+    try {
+      if (timers) {
+        await bounded(patchGate.entered, 'Graph request held across SDK deadline')
+        deadline.abort()
+      }
+      await work
+    } finally { timers?.mockRestore(); patchGate.release() }
+    const uncertain = stage === 'send' || stage === 'send-timeout'
+    const expected = uncertain ? { status: 'uncertain', problem: { code: 'SEND_UNCERTAIN', retryable: false } }
+      : { status: 'failed', problem: { code: 'SEND_NOT_DISPATCHED', retryable: false } }
+    expect(await h.inbox.operation('alice', operation.id)).toMatchObject({ ...expected, attempts: 1 })
+    await h.restart()
+    h.clock.value += 60_000
+    await h.inbox.runDue()
+    expect(await h.inbox.operation('alice', operation.id)).toMatchObject({ ...expected, attempts: 1 })
+    expect(await h.inbox.draft('alice', draft.id)).toMatchObject({ status: uncertain ? 'submitted' : 'active', bodyText: 'Fictional reply' })
+    expect(writes).toEqual(['createReply', ...(stage === 'create-timeout' ? [] : ['remote-draft']),
+      ...(uncertain ? ['send'] : stage === 'attachment' ? ['attachments'] : [])])
+  })
+
+  test('an expired hard Graph cooldown becomes a soft backoff after a network failure', async () => {
+    const h = await fixture()
+    const { account, box } = await h.seed('alice', 'expired-hard')
+    box.nextSync(new ProviderRateLimitError(FULL, undefined, { retryAfter: 9 }))
+    await expect(h.inbox.sync('alice', account.id)).rejects.toMatchObject({ code: 'RATE_LIMITED' })
+    h.clock.value += 9000
+    box.nextSync(new ProviderError(FULL, 'NETWORK', 'Fictional failure', { retryable: true }))
+    await expect(h.inbox.sync('alice', account.id)).rejects.toMatchObject({ code: 'NETWORK' })
+    const db = new Database(h.database, { readonly: true })
+    try { expect(db.query('SELECT hard,failures,next_at FROM sdk_cooldowns WHERE account=?').get(account.id))
+      .toEqual({ hard: 0, failures: 1, next_at: h.clock.value + 2000 }) }
+    finally { db.close() }
+  })
+
   test('page-only latest polls stay complete and idle after durable backfill, without losing arrival reasons', async () => {
-    const h = await fixture({ syncIntervalMs: 1000 })
+    const h = await fixture({ syncIntervalMs: 1000, idleSyncIntervalMs: 1000 })
     const { account, box } = await h.connect('alice', 'page-only-quiet')
     const mailbox = (await h.inbox.mailboxes('alice'))[0]!
     const input = { mailboxIds: [mailbox.id] }
@@ -8549,7 +8858,7 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
   })
 
   test('page-only head refreshes stop after ten pages and cursor failures never start unsolicited backfill', async () => {
-    const h = await fixture({ syncIntervalMs: 1000 })
+    const h = await fixture({ syncIntervalMs: 1000, idleSyncIntervalMs: 1000 })
     const { box } = await h.connect('alice', 'page-only-bounded')
     const mailbox = (await h.inbox.mailboxes('alice'))[0]!
     for (let page = 0; page < 10; page++) box.nextSync(receipt(Array.from({ length: 60 }, (_, index) => native(`bounded-${page}-${index}`)), `page-${page}`, {
@@ -8572,9 +8881,10 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
     expect((await h.page()).total).toBe(600)
   })
 
-  test('built-in Gmail and mock skip sync hints while other definitions retain the default', () => {
+  test('built-in Gmail and mock skip sync hints, Outlook looks up delta IDs, and other providers retain the default', () => {
     expect(builtInProviders.find(provider => provider.id === 'gmail')!.syncHints).toBe(false)
-    for (const id of ['imap', 'inbound', 'outlook']) expect(builtInProviders.find(provider => provider.id === id)!.syncHints).not.toBe(false)
+    expect(builtInProviders.find(provider => provider.id === 'outlook')!.syncHints).toBe('states-by-id')
+    for (const id of ['imap', 'inbound']) expect(builtInProviders.find(provider => provider.id === id)!.syncHints).toBeUndefined()
     const store = new MockMailStore(':memory:')
     try { expect(createMockProviderDefinition(store).syncHints).toBe(false) }
     finally { store.close() }
@@ -8816,7 +9126,7 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
   })
 
   test('poll uses current persisted accounts and intervals rather than a startup account snapshot', async () => {
-    const h = await fixture({ syncIntervalMs: 1000 })
+    const h = await fixture({ syncIntervalMs: 1000, idleSyncIntervalMs: 1000 })
     const first = await h.seed('alice', 'poll-first')
     const worker = h.worker()
     const later = await h.connect('bob', 'poll-later', [native('later')])
@@ -8832,6 +9142,80 @@ describe('worker leases, sync checkpoints, and delayed actions', () => {
     await worker.poll()
     expect(first.box.calls.sync.length).toBe(count)
     expect(later.box.calls.sync).toHaveLength(2)
+  })
+
+  test('only an interactive stream wakes its owner during a held poll; foreground actions wake and passive listeners stay idle', async () => {
+    const h = await fixture()
+    const { account, box } = await h.seed('alice', 'idle-alice')
+    const mailbox = (await h.inbox.mailboxes('alice'))[0]!
+    const message = (await h.inbox.mailboxMessages('alice', { mailboxIds: [mailbox.id] })).items[0]!
+    const bob = await h.connect('bob', 'idle-bob')
+    const held = h.gate(receipt([], 'bob-held'))
+    bob.box.nextSync(held.wait)
+    const passive = h.inbox.subscribe('alice', () => {})
+    h.inbox.start()
+    await bounded(held.entered, 'Bob’s background poll')
+    h.clock.value += 60_001
+    expect(box.calls.sync).toHaveLength(1)
+    const alice = h.gate(receipt([], 'alice-wake'))
+    box.nextSync(alice.wait)
+    const stream = await h.request('alice', '/events')
+    await bounded(alice.entered, 'Alice’s interactive wake')
+    const duplicate = await h.request('alice', '/events')
+    expect(box.calls.sync).toHaveLength(2)
+    expect(bob.box.calls.sync).toHaveLength(1)
+    await duplicate.body!.cancel()
+    await stream.body!.cancel()
+    held.release()
+    alice.release()
+    await h.inbox.poll()
+    await h.inbox.syncMailbox('alice', mailbox.id) // Join any in-flight wake before advancing the clock.
+    const before = box.calls.sync.length
+    h.clock.value += 60_001
+    const autoLabel = await h.inbox.createLabel('alice', account.id, 'Fictional AI label')
+    await h.inbox.mutate('alice', { messageIds: [message.id], changes: { addLabelIds: [autoLabel.id] }, idempotencyKey: 'background-ai' }, { background: true })
+    await h.inbox.runDue()
+    await h.inbox.poll()
+    expect(box.calls.sync).toHaveLength(before)
+    const actionWake = h.gate(receipt([], 'action-wake'))
+    box.nextSync(actionWake.wait)
+    await h.inbox.setMailboxState('alice', mailbox.id, message.id, { done: true }, message.memberships[0]!.revision)
+    await bounded(actionWake.entered, 'foreground action wake')
+    expect(box.calls.sync).toHaveLength(before + 1)
+    actionWake.release()
+    passive()
+  })
+
+  test('a throwing sync logger neither fails polling nor prevents a later owner wake', async () => {
+    const logged = [deferred<void>(), deferred<void>()]
+    let count = 0
+    const h = await fixture({ log: ({ operation }) => {
+      if (operation !== 'sync') return
+      logged[count++]?.resolve()
+      throw new Error('Fictional log sink failure')
+    } })
+    const { box } = await h.seed('alice', 'throwing-sync-log')
+    const mailbox = (await h.inbox.mailboxes('alice'))[0]!
+    const error = () => new ProviderError(FULL, 'NETWORK', 'Fictional failure', { retryable: true })
+    h.clock.value += 120_000
+    box.nextSync(error())
+    await h.inbox.poll()
+    await bounded(logged[0]!.promise, 'failing poll log sink')
+    h.inbox.start()
+    box.nextSync(error())
+    const unsubscribe = h.inbox.subscribe('alice', () => {}, { interactive: true })
+    await bounded(logged[1]!.promise, 'failing wake log sink')
+    unsubscribe()
+    await new Promise<void>(resolve => setTimeout(resolve, 0)) // Let the failed wake release its owner slot.
+    const resumed = h.gate(receipt([], 'sync-after-log-failure'))
+    box.nextSync(resumed.wait)
+    h.clock.value += 60_001
+    const next = h.inbox.subscribe('alice', () => {}, { interactive: true })
+    await bounded(resumed.entered, 'next wake after log failure')
+    resumed.release()
+    await h.inbox.syncMailbox('alice', mailbox.id)
+    next()
+    expect(count).toBe(2)
   })
 
   test('snooze deadlines survive restart, but a newer trash action is never undone by an old wakeup', async () => {
@@ -9105,6 +9489,41 @@ describe('SSE over real loopback sockets', () => {
     expect((await finalStream.next()).event).toBe('ready')
     finalController.abort()
     await finalStream.cancel()
+  })
+
+  test('the default stream cap admits twelve interactive listeners per owner and releases a cancellation once', async () => {
+    const h = await fixture()
+    let subscriptions = 0, cleanups = 0
+    const api = createInboxApi({
+      inbox: { ...h.inbox, subscribe: (owner, listener, options) => {
+        expect(options).toEqual({ interactive: true })
+        subscriptions++
+        const unsubscribe = h.inbox.subscribe(owner, listener, options)
+        return () => { cleanups++; unsubscribe() }
+      } },
+      authenticate: request => ({ id: request.headers.get('authorization') === 'Bearer bob' ? 'bob' : 'alice' }),
+    })
+    const streams: Response[] = []
+    try {
+      for (let index = 0; index < 12; index++) {
+        const stream = await api.request('/v1/events')
+        streams.push(stream)
+        expect(stream.status).toBe(200)
+      }
+      const refused = await api.request('/v1/events')
+      expect(refused.status).toBe(429)
+      expect(await refused.json()).toMatchObject({ code: 'STREAM_LIMIT', retryable: true })
+      const bob = await api.request('/v1/events', { headers: { authorization: 'Bearer bob' } })
+      streams.push(bob)
+      expect(bob.status).toBe(200)
+      await streams.shift()!.body!.cancel()
+      expect(cleanups).toBe(1)
+      const resumed = await api.request('/v1/events')
+      streams.push(resumed)
+      expect(resumed.status).toBe(200)
+      expect(subscriptions).toBe(14)
+    } finally { await Promise.all(streams.map(stream => stream.body!.cancel())) }
+    expect(cleanups).toBe(subscriptions)
   })
 
   test('streamed ChangeEvents have durable IDs, exclude the other owner, and Last-Event-ID replays exactly the disconnected gap', async () => {
@@ -12100,6 +12519,87 @@ describe('authenticated message media', () => {
     h.clock.value += 1001
     await h.request('alice', paths[1]!)
     expect(calls).toBe(5)
+  })
+
+  test('media queue waits do not start a fetch timer or cache MEDIA_BUSY; a full queue leaves free slots for other hosts', async () => {
+    const held = deferred<void>(), three = deferred<void>()
+    const saturated = deferred<void>()
+    const started: string[] = []
+    const schedule = globalThis.setTimeout
+    const activeTimeout = 9_987, queueTimeout = 8_987
+    const queueDeadlines: Array<() => void> = []
+    let activeTimers = 0
+    const timers = spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: any[]) => void, ms?: number, ...args: any[]) => {
+      if (ms === activeTimeout) activeTimers++
+      if (ms === queueTimeout) {
+        queueDeadlines.push(() => callback(...args))
+        if (queueDeadlines.length === 72) saturated.resolve()
+      }
+      return schedule(callback, ms, ...args)
+    }) as typeof setTimeout)
+    try {
+      const h = await fixture({ defaultPolicy: { remoteImages: true }, media: { timeoutMs: activeTimeout, queueTimeoutMs: queueTimeout,
+        network: network(async target => {
+          const url = new URL(target.url)
+          started.push(url.pathname)
+          if (url.hostname === 'slow.example.test') {
+            if (started.length === 3) three.resolve()
+            await held.promise
+          }
+          return response()
+        }),
+      } })
+      const pendingNames = Array.from({ length: 68 }, (_, index) => `queued-${index}`)
+      await h.seed('alice', 'media-host-queue', ['one', 'two', 'three', 'busy', ...pendingNames, 'independent'].map(name => native(name,
+        { bodyHtml: `<img src="https://${name === 'independent' ? 'other' : 'slow'}.example.test/${name}.png">` })))
+      const paths = new Map(await Promise.all((await h.page('alice', { limit: 100 })).items.map(async row =>
+        [row.subject.slice('Subject '.length), resources(await h.inbox.message('alice', row.id))[0]!] as const)))
+      const request = (name: string) => h.pending(Promise.resolve(h.request('alice', paths.get(name)!)))
+      const active = ['one', 'two', 'three'].map(request)
+      await bounded(three.promise, 'three active image fetches to one host')
+      expect(activeTimers).toBe(3)
+      const busy = request('busy')
+      const pending = pendingNames.map(request)
+      await bounded(saturated.promise, '72 slow-host requests admitted or refused')
+      expect((await request('independent')).status).toBe(200)
+      expect(activeTimers).toBe(4)
+      // Three active jobs and 64 queued jobs leave five immediate refusals.
+      expect((await Promise.all(pending.slice(63))).map(result => result.status)).toEqual(Array(5).fill(429))
+      queueDeadlines[3]!()
+      const failure = await busy
+      expect(failure.status).toBe(429)
+      expect(await failure.json()).toMatchObject({ code: 'MEDIA_BUSY', retryable: true })
+      expect(started).not.toContain('/busy.png')
+      expect(activeTimers).toBe(4)
+      held.resolve()
+      for (const result of await Promise.all([...active, ...pending.slice(0, 63)])) expect(result.status).toBe(200)
+      expect(activeTimers).toBe(67)
+      expect((await request('busy')).status).toBe(200)
+      expect(activeTimers).toBe(68)
+    } finally { held.resolve(); timers.mockRestore() }
+  })
+
+  test('media active timeout is retryable and its negative cache expires after five seconds', async () => {
+    let calls = 0, slow = true
+    const h = await fixture({ defaultPolicy: { remoteImages: true }, media: { timeoutMs: 50,
+      network: network(async (_target, signal) => {
+        calls++
+        if (slow) return new Promise<Response>((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+        return response()
+      }),
+    } })
+    await h.seed('alice', 'media-active-timeout', [native('slow', { bodyHtml: html })])
+    const path = resources(await h.inbox.message('alice', (await h.page()).items[0]!.id))[0]!
+    const timedOut = await h.request('alice', path)
+    expect(timedOut.status).toBe(504)
+    expect(await timedOut.json()).toMatchObject({ code: 'MEDIA_TIMEOUT', retryable: true })
+    slow = false
+    h.clock.value += 4_999
+    expect((await h.request('alice', path)).status).toBe(504)
+    expect(calls).toBe(1)
+    h.clock.value += 1
+    expect((await h.request('alice', path)).status).toBe(200)
+    expect(calls).toBe(2)
   })
 
   test('entry limits also bound tiny cached resources independently of the byte budget', async () => {

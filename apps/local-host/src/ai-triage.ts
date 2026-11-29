@@ -792,7 +792,7 @@ export function createAiTriageService({ database: db, inbox, configuration, conf
     if (!target && !remove.length) return
     const messageIds = decision.messageIds.slice(0, 50), changes = { ...(target ? { addLabelIds: [target.id] } : {}), ...(remove.length ? { removeLabelIds: remove } : {}) }
     // Keyed by assessed input and exact change so a repeat is a no-op, while a later label set for the same assessment is a new receipt.
-    await inbox.mutate(owner, { messageIds, changes, idempotencyKey: `ai-label:${decision.inputHash.slice(0, 24)}:${digest({ messageIds, changes }).slice(0, 24)}` })
+    await inbox.mutate(owner, { messageIds, changes, idempotencyKey: `ai-label:${decision.inputHash.slice(0, 24)}:${digest({ messageIds, changes }).slice(0, 24)}` }, { background: true })
   }
   /** Turning labels on labels what is already assessed, newest first and bounded, without any inference. */
   function labelBacklog(owner: string) {

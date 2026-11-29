@@ -1,7 +1,7 @@
 import { getApplicationScope, validApplicationScope, type ApplicationScope } from "./application-scope.ts";
 
 export type ApplicationAccess =
-  | { method: "loopback" }
+  | { method: "loopback" | "tailscale" }
   | { method: "google"; authenticated: true; user: { name: string; email: string }; scope: string }
   | { method: "google"; authenticated: false; user: null; scope: null };
 
@@ -119,7 +119,7 @@ export async function readApplicationAccess(signal?: AbortSignal): Promise<Appli
   }
   signal?.throwIfAborted();
   if (!value || typeof value !== "object" || !("method" in value)) throw new Error("Invalid access response.");
-  if (value.method === "loopback") return { method: "loopback" };
+  if (value.method === "loopback" || value.method === "tailscale") return { method: value.method };
   if (value.method !== "google" || !("authenticated" in value) || typeof value.authenticated !== "boolean") throw new Error("Invalid access response.");
   const user = "user" in value ? value.user : null;
   const scope = "scope" in value ? value.scope : null;

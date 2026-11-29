@@ -391,7 +391,7 @@ export function createInboxApi(options: InboxApiOptions) {
   }
   const heartbeatMs = options.heartbeatMs ?? 15000
   const streamPollMs = options.streamPollMs ?? 1000
-  const maxStreams = options.maxStreamsPerOwner ?? 4
+  const maxStreams = options.maxStreamsPerOwner ?? 12
   for (const value of [heartbeatMs, streamPollMs, maxStreams]) {
     if (!Number.isSafeInteger(value) || value < 1 || value > 2147483647) throw new RangeError('Stream limits must be positive integers')
   }
@@ -911,7 +911,7 @@ export function createInboxApi(options: InboxApiOptions) {
       if (!closed) page = await inbox.changes(owner, { since: cursor, limit: STREAM_PAGE_SIZE })
       if (!closed) {
         // A reread after subscribing closes the read/subscribe race; notifications carry no data.
-        unsubscribe = inbox.subscribe(owner, wake)
+        unsubscribe = inbox.subscribe(owner, wake, { interactive: true })
         pollTimer = setInterval(wake, streamPollMs)
         heartbeatTimer = setInterval(() => { heartbeat = true; resume() }, heartbeatMs)
       }

@@ -2,6 +2,7 @@ import { createHmac, randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { createMockHost, createMockProviderDefinition, type MockHost } from '@superlocal/mock-api'
 import { createInbox, InboxError, type Inbox } from 'inbox-sdk'
+import { renderEmailDocument } from 'inbox-sdk/email-document'
 import { createInboxApi } from 'inbox-sdk/http'
 import { loadLocalConfig, object, type LocalConfig } from './config'
 import { createInboxViewPreferencesStore, INBOX_PREFERENCES_BODY_LIMIT } from './inbox-preferences'
@@ -28,6 +29,9 @@ function sdkDiagnostic(value: { provider: string; status?: number; retryAfterSec
   return { provider: word(value.provider), status: count(value.status), retryAfterSeconds: count(value.retryAfterSeconds), upstream: word(value.upstream), kind: word(value.kind) }
 }
 const safeHeaders = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', Vary: 'Origin, Cookie' }
+const messageRenderPath = /^\/host\/messages\/([^/%]+)\/([^/%]+)\/render$/
+const messageFontSize = { small: 'Small', medium: 'Medium', large: 'Large' } as const
+const messageCsp = "sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox; default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'none'; connect-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
 function problem(status: number, code: string, error: string): Response {
   return Response.json({ code, error, retryable: status >= 500 }, { status, headers: safeHeaders })
 }
@@ -92,6 +96,10 @@ function credentialsFor(provider: HostProviderRegistration, input: Record<string
 }
 
 export async function createLocalHost(config: LocalConfig = loadLocalConfig(), environment: NodeJS.ProcessEnv = process.env) {
+  const streamLimit = environment.SUPERLOCAL_MAX_STREAMS_PER_OWNER
+  if (streamLimit !== undefined && (!/^[1-9]\d?$/.test(streamLimit) || Number(streamLimit) > 64)) {
+    throw new Error('SUPERLOCAL_MAX_STREAMS_PER_OWNER must be an integer between 1 and 64.')
+  }
   assertApplicationAuthRuntime(config)
   const runtime = openLocalRuntime(config)
   let applicationAuth: Awaited<ReturnType<typeof createApplicationAuth>> | undefined
@@ -200,14 +208,14 @@ export async function createLocalHost(config: LocalConfig = loadLocalConfig(), e
     return undefined
   }
   function scopeMatches(request: Request, scope: string | undefined): boolean {
-    if (!applicationAuth) return true
     const supplied = request.headers.get('x-superlocal-scope')
+    if (!applicationAuth) return supplied === null || !messageRenderPath.test(new URL(request.url).pathname)
     if (supplied !== null) return supplied === scope
     const path = new URL(request.url).pathname
     // Only native element/download URLs have no custom header. Their opaque IDs remain
     // owner-checked by the SDK; never exempt a generic JSON GET or an encoded path alias.
     return ['GET', 'HEAD'].includes(request.method) && (/^\/v1\/messages\/[^/%]+\/media\/[^/%]+$/.test(path) || /^\/v1\/blobs\/[^/%]+$/.test(path)) ||
-      request.method === 'GET' && (/^\/host\/sender-domains\/[^/%]+\/icon$/.test(path) || extensions.some(extension => extension.callbackPath === path) || !!mailboxAuthorization(path))
+      request.method === 'GET' && (messageRenderPath.test(path) || /^\/host\/sender-domains\/[^/%]+\/icon$/.test(path) || extensions.some(extension => extension.callbackPath === path) || !!mailboxAuthorization(path))
   }
   function ownsMailboxAuthorization(request: Request, owner: string): boolean {
     const handoff = request.method === 'GET' ? mailboxAuthorization(new URL(request.url).pathname) : undefined
@@ -220,7 +228,8 @@ export async function createLocalHost(config: LocalConfig = loadLocalConfig(), e
     const identity = await currentIdentity(request)
     return identity && scopeMatches(request, identity.scope) && ownsMailboxAuthorization(request, identity.id) ? { id: identity.id } : null
   }
-  const api = createInboxApi({ inbox: liveInbox, authenticate, allowedOrigins })
+  const api = createInboxApi({ inbox: liveInbox, authenticate, allowedOrigins,
+    maxStreamsPerOwner: streamLimit === undefined ? undefined : Number(streamLimit) })
   extensions = registrations.flatMap(registration => registration.mount ? [registration.mount(liveInbox, authenticate)] : [])
 
   function session(request: Request): Response {
@@ -255,6 +264,7 @@ export async function createLocalHost(config: LocalConfig = loadLocalConfig(), e
     let normalized: string
     try { normalized = decodeURIComponent(url.pathname).replace(/\/+$/, '') } catch { return problem(400, 'HOST_INVALID_PATH', 'Invalid request path.') }
     if (normalized !== url.pathname && (normalized === '/session' || normalized.startsWith('/api/auth') || normalized.startsWith('/host/auth') || applicationAuth && !!mailboxAuthorization(normalized))) return problem(400, 'HOST_INVALID_PATH', 'Use the exact authentication path.')
+    if (normalized !== url.pathname && messageRenderPath.test(normalized)) return problem(400, 'HOST_INVALID_PATH', 'Use the exact message render path.')
     if (url.pathname === '/session') return url.search ? problem(400, 'HOST_INVALID_INPUT', 'Session initialization takes no query parameters.') : session(request)
     if (url.pathname === '/health' && request.method === 'GET') return Response.json({ ok: true }, { headers: safeHeaders })
     if (url.pathname.startsWith('/api/auth')) return applicationAuth && url.pathname === '/api/auth/callback/google' ? applicationAuth.handle(request) : problem(404, 'NOT_FOUND', 'Route not found.')
@@ -262,7 +272,7 @@ export async function createLocalHost(config: LocalConfig = loadLocalConfig(), e
       if (applicationAuth) return applicationAuth.handle(request)
       const origin = request.headers.get('origin')
       if (origin && !origins.has(origin) || request.headers.get('sec-fetch-site') === 'cross-site') return problem(403, 'HOST_ORIGIN_FORBIDDEN', 'This request origin is not permitted.')
-      if (url.pathname === '/host/auth' && request.method === 'GET' && !url.search) return Response.json({ method: 'loopback' }, { headers: safeHeaders })
+      if (url.pathname === '/host/auth' && request.method === 'GET' && !url.search) return Response.json({ method: config.auth.method }, { headers: safeHeaders })
       return problem(404, 'NOT_FOUND', 'Route not found.')
     }
     const extension = extensions.find(extension => extension.matches(url.pathname))
@@ -282,8 +292,19 @@ export async function createLocalHost(config: LocalConfig = loadLocalConfig(), e
     }
     if (!ownsMailboxAuthorization(request, identity.id)) return problem(404, 'NOT_FOUND', 'OAuth attempt not found.')
     const owner = identity.id
-    const { inboxPreferences, splitPreferences, attentionFeedback, attentionOverrides, senderDomains, inboxWindow } = contextFor(owner)
     if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method) && (!origin || !origins.has(origin))) return problem(403, 'HOST_ORIGIN_FORBIDDEN', 'An exact allowed Origin is required for changes.')
+    const render = messageRenderPath.exec(url.pathname)
+    if (render) {
+      if (request.method !== 'GET') return problem(405, 'HOST_METHOD_NOT_ALLOWED', 'Use GET to render a message.')
+      const size = url.searchParams.get('size')
+      if ([...url.searchParams.keys()].some(key => key !== 'size') || url.searchParams.getAll('size').length > 1
+        || size !== null && !Object.hasOwn(messageFontSize, size)) return problem(400, 'HOST_INVALID_INPUT', 'Expected an optional small, medium or large size.')
+      const message = await liveInbox.mailboxMessage(owner, render[1]!, render[2]!)
+      const { html, blockedImages } = renderEmailDocument(message, { fontSize: size === null ? undefined : messageFontSize[size as keyof typeof messageFontSize] })
+      return new Response(html, { headers: { ...safeHeaders, 'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': messageCsp, 'X-Frame-Options': 'SAMEORIGIN', 'X-Superlocal-Blocked-Images': String(blockedImages) } })
+    }
+    const { inboxPreferences, splitPreferences, attentionFeedback, attentionOverrides, senderDomains, inboxWindow } = contextFor(owner)
     if (url.pathname.startsWith('/host/inbox/')) {
       if (url.search) return problem(400, 'HOST_INBOX_INVALID', 'Inbox input belongs in the JSON body.')
       if (request.method !== 'POST') return problem(405, 'HOST_METHOD_NOT_ALLOWED', 'Use POST for inbox queries.')

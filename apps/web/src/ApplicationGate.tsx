@@ -60,7 +60,7 @@ export default function ApplicationGate() {
     try {
       const next = await readApplicationAccess(controller.signal);
       if (controller.signal.aborted || version !== sequence.current) return;
-      const ready = next.method === "loopback" || next.authenticated;
+      const ready = next.method !== "google" || next.authenticated;
       if (!ready) {
         current.current = next;
         recovery.current = null;
