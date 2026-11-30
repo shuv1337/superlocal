@@ -8005,11 +8005,12 @@ describe('source-scoped sending identities', () => {
     outage = false; identities = [primary]; h.clock.value += 60_001
     await h.inbox.runDue()
     expect(await h.inbox.operation('alice', operation.id)).toMatchObject({ status: 'failed', problem: { code: 'FORBIDDEN_SENDER' } })
-    expect(await h.inbox.draft('alice', draft.id)).toMatchObject({ from: alias.email, status: 'active' })
+    const restored = await h.inbox.draft('alice', draft.id)
+    expect(restored).toMatchObject({ from: alias.email, status: 'active', revision: draft.revision + 1 })
     outage = true; h.clock.value += 60_001
-    await expect(h.inbox.submit('alice', draft.id, { revision: draft.revision, idempotencyKey: 'settings-outage' })).rejects.toMatchObject({ code: 'AUTHORIZATION' })
+    await expect(h.inbox.submit('alice', restored.id, { revision: restored.revision, idempotencyKey: 'settings-outage' })).rejects.toMatchObject({ code: 'AUTHORIZATION' })
     expect((await h.inbox.account('alice', account.id)).status).toBe('connected')
-    expect(await h.inbox.draft('alice', draft.id)).toMatchObject({ from: alias.email, status: 'active' })
+    expect(await h.inbox.draft('alice', draft.id)).toEqual(restored)
     expect(box.calls.send).toEqual([])
     const legacy = await fixture()
     const connected = await legacy.connect('alice', 'legacy-senders', [], FULL, [alias.email])
@@ -8338,17 +8339,30 @@ describe('atomic draft submission and send scheduling', () => {
     expect(policy.undoSendSeconds).toBeGreaterThan(0)
     for (const action of ['cancel', 'undo']) {
       const draft = await h.draft('alice', account.id, { to: [participant('recipient@example.test')], subject: action, bodyText: 'Keep this draft' })
+      const path = `/drafts/${draft.id}`
+      const originalTag = await etag(h, 'alice', path)
       const operation = await h.submit('alice', draft, `held-${action}`)
       expect(operation.status).toBe('pending')
       expect(Date.parse(operation.sendAt!)).toBe(h.clock.value + policy.undoSendSeconds * 1000)
       await h.inbox.runDue()
       expect(box.calls.send).toEqual([])
+      h.clock.value += 1
       const cancelled = await h.json<Operation>('alice', `/operations/${operation.id}/${action}`, {}, 'POST')
       expect(cancelled.status).toBe('cancelled')
-      expect((await h.inbox.draft('alice', draft.id))).toMatchObject({ status: 'active', bodyText: 'Keep this draft' })
-      const replay = await h.submit('alice', draft, `held-${action}`)
-      expect(replay.id).toBe(operation.id)
-      expect(replay.status).toBe('cancelled')
+      const restored = await h.json<Draft>('alice', path)
+      expect(restored).toEqual({ ...draft, revision: draft.revision + 1, updatedAt: new Date(h.clock.value).toISOString() })
+      expect(await etag(h, 'alice', path)).not.toBe(originalTag)
+      await invalid(await h.request('alice', path, {
+        method: 'PATCH', headers: { 'content-type': 'application/json', 'If-Match': originalTag }, body: JSON.stringify({ subject: 'Stale edit' }),
+      }), 412)
+      await invalid(await h.request('alice', `${path}/submit`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'Idempotency-Key': `stale-${action}` }, body: JSON.stringify({ revision: draft.revision }),
+      }), 412)
+      const resubmitted = await h.submit('alice', restored, `restored-${action}`)
+      expect(resubmitted.status).toBe('pending')
+      expect(resubmitted.id).not.toBe(operation.id)
+      expect(await h.submit('alice', draft, `held-${action}`)).toEqual(cancelled)
+      await h.json<Operation>('alice', `/operations/${resubmitted.id}/cancel`, {}, 'POST')
     }
     h.clock.value += 3_600_000
     await h.restart()
@@ -8429,12 +8443,22 @@ describe('atomic draft submission and send scheduling', () => {
     box.nextSend(new ProviderError(FULL, 'VALIDATION', 'Recipient rejected', { status: 422, retryable: false }))
     const badDraft = await h.draft('alice', account.id, { to: [participant('rejected@example.test')], subject: 'No delivery' })
     const failed = await h.submit('alice', badDraft, 'permanent-send-failure')
+    h.clock.value += 1
     await h.inbox.runDue()
-    expect((await h.inbox.operation('alice', failed.id))).toMatchObject({ status: 'failed', attempts: 1, problem: { retryable: false } })
+    const receipt = await h.inbox.operation('alice', failed.id)
+    expect(receipt).toMatchObject({ status: 'failed', attempts: 1, problem: { retryable: false } })
+    const restored = await h.inbox.draft('alice', badDraft.id)
+    expect(restored).toEqual({ ...badDraft, revision: badDraft.revision + 1, updatedAt: new Date(h.clock.value).toISOString() })
+    await expect(h.inbox.submit('alice', badDraft.id, { revision: badDraft.revision, idempotencyKey: 'stale-after-failure' }))
+      .rejects.toMatchObject({ code: 'PRECONDITION_FAILED', status: 412 })
     h.clock.value += 86_400_000
     await h.inbox.runDue()
     expect(box.calls.send).toHaveLength(3)
     expect((await h.page('alice', { folder: 'sent' })).items.map(message => message.subject)).toEqual(['Safe retry'])
+    const resubmitted = await h.submit('alice', restored, 'restored-after-failure')
+    expect(resubmitted.status).toBe('pending')
+    expect(resubmitted.id).not.toBe(failed.id)
+    expect(await h.submit('alice', badDraft, 'permanent-send-failure')).toEqual(receipt)
   })
 })
 

@@ -1748,6 +1748,8 @@ export function createInbox(options: InboxOptions): Inbox {
     const draft = JSON.parse(stored.data) as Draft
     if (draft.revision !== payload.draft.revision) return
     draft.status = 'active'
+    draft.revision += 1
+    draft.updatedAt = new Date(now()).toISOString()
     db.query('UPDATE sdk_drafts SET data=? WHERE id=? AND owner=?').run(JSON.stringify(draft), draft.id, row.owner)
     event(row.owner, 'draft.updated', row.account, draft.id)
   }
@@ -3332,10 +3334,7 @@ export function createInbox(options: InboxOptions): Inbox {
       if (op.status !== 'pending') throw new InboxError('CANNOT_CANCEL', 'The operation has already started.', 409)
       op.status = 'cancelled'; saveOperation(row, op)
       if (row.type === 'mutation') for (const mid of (JSON.parse(row.payload) as MutationPayload).input.messageIds) { projectMutation(op, mid); event(owner, 'mail.changed', row.account, mid) }
-      else {
-        const draft = draftRow(owner, (JSON.parse(row.payload) as SendPayload).draft.id)
-        draft.status = 'active'; db.query('UPDATE sdk_drafts SET data=? WHERE id=? AND owner=?').run(JSON.stringify(draft), draft.id, owner); event(owner, 'draft.updated', row.account, draft.id)
-      }
+      else restoreDraft(row)
       return op
     })),
     reschedule: (owner, id, sendAt) => run(() => transaction(() => {
